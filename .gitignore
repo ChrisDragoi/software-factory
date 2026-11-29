@@ -155,3 +155,28 @@ vite.config.ts.timestamp-*
 .nx/cache
 .nx/workspace-data
 .nx/migrate-runs
+
+# IDE
+.idea/
+*.iml
+
+# Node.js
+node_modules/
+dist/
+.astro/
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+
+# Secrets
+.env
+.env.*
+!.env.example
+auth.json
+.codex/
+
+# Local logs
+*.log
+codex-test.jsonl

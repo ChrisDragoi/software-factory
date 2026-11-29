@@ -180,3 +180,5 @@ auth.json
 # Local logs
 *.log
 codex-test.jsonl
+
+audit/local/

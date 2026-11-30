@@ -14,6 +14,28 @@ from typing import Literal
 SandboxMode = Literal["read-only", "workspace-write"]
 
 
+_SYSTEM_ENV = ("PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL")
+
+
+class IsolatedAuthRequired(RuntimeError):
+    """The dedicated Codex API key is unavailable."""
+
+
+def isolated_codex_env(runtime: Path) -> dict[str, str]:
+    """Build a fresh CLI environment without ambient authentication."""
+    env = {key: os.environ[key] for key in _SYSTEM_ENV if key in os.environ}
+    key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if not key or not key.strip():
+        raise IsolatedAuthRequired("Set CODEX_API_KEY for the isolated runner; personal Codex login reuse is unavailable")
+    env["CODEX_API_KEY"] = key
+    for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "TEMP", "TMP", "TMPDIR",
+    ):
+        env[key] = str(runtime)
+    return env
+
+
 class ExecutionError(str, Enum):
     """Stable error codes that are safe to include in audit records."""
 
@@ -99,6 +121,8 @@ def run_codex(
     cwd: Path | str | None = None,
     sandbox: SandboxMode = "read-only",
     timeout_seconds: float = 120,
+    isolated_env: dict[str, str] | None = None,
+    allow_shell: bool = True,
 ) -> CodexResult:
     """Send a prompt over UTF-8 stdin and return captured output and diagnostics."""
     if sandbox not in ("read-only", "workspace-write"):
@@ -118,6 +142,21 @@ def run_codex(
             "--ask-for-approval", "never",
             "exec", "--sandbox", sandbox, "--json", "-",
         ]
+        process_options = {}
+        if isolated_env is not None:
+            options_index = command.index("--ask-for-approval")
+            command[options_index:options_index] = [
+                "-c", 'cli_auth_credentials_store="ephemeral"',
+                "-c", 'shell_environment_policy.inherit="none"',
+                "-c", "sandbox_workspace_write.network_access=false",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            ]
+            command[-1:-1] = ["--skip-git-repo-check", "--ephemeral"]
+            process_options["env"] = isolated_env
+        if not allow_shell:
+            options_index = command.index("--ask-for-approval")
+            command[options_index:options_index] = ["--disable", "shell_tool"]
         completed = subprocess.run(
             command,
             input=prompt_bytes,
@@ -126,6 +165,7 @@ def run_codex(
             timeout=timeout_seconds,
             check=False,
             shell=False,
+            **process_options,
         )
         exit_code = completed.returncode
         raw_stdout, raw_stderr = completed.stdout, completed.stderr

@@ -38,6 +38,31 @@ class AuditAction(str, Enum):
     REPAIR_FAILURE = "repair_failure"
 
 
+class CodingStep(str, Enum):
+    PREFLIGHT = "preflight"
+    ISSUE = "issue"
+    WORKSPACE = "workspace"
+    CODEX = "codex"
+    VALIDATION = "validation"
+    BRANCH = "branch"
+    COMMIT = "commit"
+    PUSH = "push"
+    PULL_REQUEST = "pull_request"
+    CLEANUP = "cleanup"
+    COMPLETE = "complete"
+
+
+class ReviewStep(str, Enum):
+    FETCH = "fetch"
+    DIFF = "diff"
+    PROMPT = "prompt"
+    CODEX = "codex"
+    OUTPUT = "output"
+    VERIFY = "verify"
+    PUBLISH = "publish"
+    COMPLETE = "complete"
+
+
 def _append_codex_metadata(record: dict[str, object], result: CodexResult) -> None:
     for event in result.events:
         if event.get("type") == "thread.started":
@@ -62,6 +87,48 @@ class AuditLogger:
     def __init__(self, directory: Path = _DEFAULT_LOG_DIRECTORY) -> None:
         """Use the repository's local audit directory by default."""
         self.path = directory / "executions.jsonl"
+
+    def record_coding_step(
+        self, issue_number: int, step: CodingStep, outcome: str, *, dry_run: bool
+    ) -> None:
+        """Record an orchestration event using only allowlisted values."""
+        if type(issue_number) is not int or not 0 < issue_number <= 2**63 - 1:
+            raise ValueError("Expected a positive GitHub issue number")
+        if (
+            not isinstance(step, CodingStep) or type(dry_run) is not bool
+            or outcome not in ("succeeded", "failed", "no_changes", "validated")
+        ):
+            raise ValueError("Unsupported coding audit event")
+        self._append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "agent": AgentIdentity.CODING.value,
+            "action": AuditAction.IMPLEMENT_ISSUE.value,
+            "issue_number": issue_number,
+            "step": step.value,
+            "status": outcome,
+            "dry_run": dry_run,
+        })
+
+    def record_review_step(
+        self, issue_number: int, pr_number: int, step: ReviewStep, outcome: str, *, dry_run: bool
+    ) -> None:
+        """Record allowlisted review stages without review content."""
+        if any(type(number) is not int or not 0 < number <= 2**63 - 1 for number in (issue_number, pr_number)):
+            raise ValueError("Expected positive GitHub issue and pull request numbers")
+        if not isinstance(step, ReviewStep) or type(dry_run) is not bool or outcome not in (
+            "succeeded", "failed", "validated"
+        ):
+            raise ValueError("Unsupported review audit event")
+        self._append({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "agent": AgentIdentity.REVIEW.value,
+            "action": AuditAction.REVIEW_PULL_REQUEST.value,
+            "issue_number": issue_number,
+            "pr_number": pr_number,
+            "step": step.value,
+            "status": outcome,
+            "dry_run": dry_run,
+        })
 
     def record_execution(
         self,
@@ -99,8 +166,11 @@ class AuditLogger:
         }
         _append_codex_metadata(record, result)
 
+        self._append(record)
+        return execution_id
+
+    def _append(self, record: dict[str, object]) -> None:
         line = json.dumps(record, separators=(",", ":")) + "\n"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("ab") as log:
             log.write(line.encode("utf-8"))
-        return execution_id

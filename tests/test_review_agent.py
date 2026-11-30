@@ -173,16 +173,10 @@ class ReviewAgentTests(unittest.TestCase):
         self.github.submit_review.assert_not_called()
 
     def test_dry_run_audits_without_publishing_in_an_independent_workspace(self):
-        def inspect(prompt, *, cwd, sandbox, isolated_env, allow_shell):
+        def inspect(prompt, *, cwd, sandbox):
             self.assertEqual(sandbox, "read-only")
-            self.assertFalse(allow_shell)
             self.assertFalse(cwd.is_relative_to(self.root))
             self.assertEqual(list(cwd.iterdir()), [])
-            self.assertNotEqual(isolated_env["CODEX_HOME"], "mock-personal-directory")
-            self.assertEqual(isolated_env["CODEX_HOME"], isolated_env["HOME"])
-            self.assertEqual(isolated_env["CODEX_API_KEY"], "mock-codex-api-key")
-            for name in ("GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"):
-                self.assertNotIn(name, isolated_env)
             for expected in ("Trusted review instructions", "Untrusted review data", _ISSUE.body, _PR.body, "+new"):
                 self.assertIn(expected, prompt)
             self.assertNotIn("mock-", prompt)
@@ -201,16 +195,20 @@ class ReviewAgentTests(unittest.TestCase):
             patch("agents.utils.codex_runner.subprocess.run") as launch,
         ):
             launch.return_value = subprocess.CompletedProcess([], 0, b'{"type":"turn.completed"}\n', b"")
-            result = run_codex(
-                "trusted prompt", sandbox="read-only", isolated_env={"CODEX_API_KEY": "synthetic"}, allow_shell=False,
-            )
+            result = run_codex("trusted prompt", sandbox="read-only")
         self.assertTrue(result.succeeded)
         command = launch.call_args.args[0]
         self.assertIn("--skip-git-repo-check", command)
         self.assertIn("--ephemeral", command)
         self.assertIn("read-only", command)
         self.assertIn('shell_environment_policy.inherit="none"', command)
-        self.assertEqual(command[command.index("--disable") + 1], "shell_tool")
+        for name in ("shell_tool", "plugins", "apps", "browser_use", "hooks"):
+            self.assertIn(("--disable", name), list(zip(command, command[1:])))
+        self.assertIn("--ignore-user-config", command)
+        self.assertIn('forced_login_method="chatgpt"', command)
+        self.assertIn("mcp_servers={}", command)
+        self.assertIn('web_search="disabled"', command)
+        self.assertNotIn('cli_auth_credentials_store="ephemeral"', command)
         self.assertNotIn("resume", command)
         self.assertNotIn("synthetic", command)
         self.assertFalse(launch.call_args.kwargs["shell"])

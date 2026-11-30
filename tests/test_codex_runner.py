@@ -25,16 +25,17 @@ class CodexRunnerTests(unittest.TestCase):
         output = '{"type":"turn.completed","message":"café"}\r\n'
         self.complete(output.encode("utf-8"), "café".encode("utf-8"))
         result = run_codex("--dangerously-bypass-approvals-and-sandbox café")
-        self.run_process.assert_called_once_with(
-            ["codex", "--ask-for-approval", "never", "exec",
-             "--sandbox", "read-only", "--json", "-"],
-            input="--dangerously-bypass-approvals-and-sandbox café".encode("utf-8"),
-            capture_output=True,
-            cwd=None,
-            timeout=120,
-            check=False,
-            shell=False,
-        )
+        self.run_process.assert_called_once()
+        command = self.run_process.call_args.args[0]
+        options = self.run_process.call_args.kwargs
+        self.assertEqual(command[-8:], ["exec", "--sandbox", "read-only", "--json",
+                                        "--ignore-user-config", "--skip-git-repo-check", "--ephemeral", "-"])
+        self.assertEqual(options["input"], "--dangerously-bypass-approvals-and-sandbox caf\u00e9".encode("utf-8"))
+        self.assertTrue(options["capture_output"])
+        self.assertIsNone(options["cwd"])
+        self.assertEqual(options["timeout"], 120)
+        self.assertFalse(options["check"])
+        self.assertFalse(options["shell"])
         self.assertTrue(result.succeeded)
         self.assertEqual(result.exit_code, 0)
         self.assertGreaterEqual(result.duration_seconds, 0)

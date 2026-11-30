@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .utils.audit_logger import AgentIdentity, AuditAction, AuditLogger, ReviewStep
-from .utils.codex_runner import CodexResult, IsolatedAuthRequired, isolated_codex_env, run_codex
+from .utils.codex_runner import CodexResult, parse_final_json, run_codex
 from .utils.github_client import GitHubClient, GitHubError, PullRequest, PullRequestFile
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -89,30 +89,12 @@ def _validate_files(files: list[PullRequestFile]) -> set[str]:
     return paths
 
 
-def _unique_keys(pairs: list[tuple[str, object]]) -> dict:
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON keys")
-    return result
-
-
 def _valid_text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and len(value) <= 600 and value.isprintable()
 
 
 def _parse_review(result: CodexResult, changed_paths: set[str]) -> Review:
-    final = None
-    completed = False
-    for event in result.events:
-        item = event.get("item")
-        if event.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
-            final = item.get("text")
-            completed = False
-        elif event.get("type") == "turn.completed":
-            completed = True
-    if not completed or not isinstance(final, str) or len(final) > 16_000:
-        raise ReviewAgentError("Missing or oversized final review")
-    data = json.loads(final, object_pairs_hook=_unique_keys)
+    data = parse_final_json(result, max_length=16_000)
     if not isinstance(data, dict) or set(data) != {"verdict", "findings"}:
         raise ReviewAgentError("Invalid review schema")
     verdict, findings = data["verdict"], data["findings"]
@@ -197,14 +179,9 @@ def review_pull_request(
             private = Path(directory).resolve()
             if private.is_relative_to(root):
                 raise ReviewAgentError("The review workspace must be outside the repository")
-            runtime = private / "runtime"
             workspace = private / "workspace"
-            runtime.mkdir()
             workspace.mkdir()
-            result = run_codex(
-                prompt, cwd=workspace, sandbox="read-only", isolated_env=isolated_codex_env(runtime),
-                allow_shell=False,
-            )
+            result = run_codex(prompt, cwd=workspace, sandbox="read-only")
         audit.record_execution(
             agent=AgentIdentity.REVIEW, issue_number=issue_number,
             action=AuditAction.REVIEW_PULL_REQUEST, result=result,
@@ -228,15 +205,12 @@ def review_pull_request(
         step = ReviewStep.COMPLETE
         record("validated" if dry_run else "succeeded")
         return review
-    except (ReviewAgentError, GitHubError, IsolatedAuthRequired, OSError, ValueError, RecursionError) as error:
+    except (ReviewAgentError, GitHubError, OSError, ValueError, RecursionError):
         try:
             record("failed")
         except OSError:
             raise ReviewAgentError(f"Review Agent failed during {step.value}. Audit log unavailable.") from None
-        message = f"Review Agent failed during {step.value}"
-        if isinstance(error, IsolatedAuthRequired):
-            message = f"{message}. {error}"
-        raise ReviewAgentError(message) from None
+        raise ReviewAgentError(f"Review Agent failed during {step.value}") from None
 
 
 def main(argv: list[str] | None = None) -> int:

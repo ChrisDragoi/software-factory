@@ -20,7 +20,14 @@ _SHA = "a" * 40
 _ATTEMPT = UUID("00000000-0000-4000-8000-000000000011")
 _BRANCH = f"coding/issue-7-{_ATTEMPT.hex}"
 _PUSH_URL = "https://github.com/owner/repo.git"
-_SUCCESS = CodexResult(0, 0.1, ({"type": "turn.completed"},), "", "", ())
+def _proposal(changes):
+    return CodexResult(0, 0.1, (
+        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"changes": changes})}},
+        {"type": "turn.completed"},
+    ), "", "", ())
+
+
+_SUCCESS = _proposal([])
 
 
 class CodingAgentTests(unittest.TestCase):
@@ -61,7 +68,7 @@ class CodingAgentTests(unittest.TestCase):
             return "website/index.html\0"
         return ""
 
-    def generate(self, prompt, *, cwd, sandbox, isolated_env):
+    def generate(self, prompt, *, cwd, sandbox):
         self.assertEqual({path.name for path in cwd.iterdir()}, {"website", "AGENTS.md"})
         self.assertEqual((cwd / "website" / "index.html").read_bytes(), b"original")
         self.assertEqual((cwd / "AGENTS.md").read_bytes(), b"Trusted instructions")
@@ -71,17 +78,11 @@ class CodingAgentTests(unittest.TestCase):
         self.assertIn("Issue title", prompt)
         self.assertIn("Acceptance criteria: update the page", prompt)
         self.assertNotIn("private-", prompt)
-        self.assertEqual(sandbox, "workspace-write")
-        self.assertNotIn("GITHUB_TOKEN", isolated_env)
-        self.assertNotIn("GITHUB_REPOSITORY", isolated_env)
-        self.assertNotIn("UNRELATED_SECRET", isolated_env)
-        self.assertEqual(isolated_env["CODEX_API_KEY"], "dedicated-openai")
-        self.assertNotIn("OPENAI_API_KEY", isolated_env)
-        self.assertNotIn("CODEX_ACCESS_TOKEN", isolated_env)
-        self.assertEqual(isolated_env["HOME"], isolated_env["CODEX_HOME"])
-        self.assertTrue(Path(isolated_env["CODEX_HOME"]).is_dir())
-        (cwd / "website" / "index.html").write_bytes(b"updated")
-        return _SUCCESS
+        self.assertEqual(sandbox, "read-only")
+        self.assertIn('"path": "website/index.html"', prompt)
+        self.assertIn('"content": "original"', prompt)
+        return _proposal([{"path": "website/index.html", "content": "updated"}])
+
 
     def run_issue(self, *, dry_run=False, number=7):
         return process_issue(number, dry_run=dry_run, root=self.root, github=self.github, audit=self.audit)
@@ -155,14 +156,12 @@ class CodingAgentTests(unittest.TestCase):
         self.github.get_issue.assert_not_called()
         self.assert_no_publication()
 
-    def test_missing_api_key_does_not_fall_back_to_personal_login(self):
+    def test_coding_does_not_require_an_api_key(self):
         with patch.dict(os.environ, {"CODEX_API_KEY": "", "OPENAI_API_KEY": ""}):
-            with self.assertRaisesRegex(CodingAgentError, "Set CODEX_API_KEY"):
-                self.run_issue(dry_run=True)
-        self.codex.assert_not_called()
+            self.assertIsNone(self.run_issue(dry_run=True))
+        self.codex.assert_called_once()
         self.assert_no_publication()
-        self.assertEqual(self.records()[-1]["step"], "codex")
-        self.assertEqual(self.records()[-1]["status"], "failed")
+        self.assertEqual(self.records()[-1]["status"], "validated")
 
     def test_dry_run_executes_and_validates_without_publication(self):
         self.assertIsNone(self.run_issue(dry_run=True))
@@ -244,6 +243,31 @@ class CodingAgentTests(unittest.TestCase):
                     self.run_issue()
         self.assert_no_publication()
 
+    def test_rejects_invalid_model_proposals_without_publishing(self):
+        self.codex.side_effect = None
+        for changes in (
+            [{"path": "website/../escaped", "content": "unsafe"}],
+            [{"path": "outside.txt", "content": "unsafe"}],
+            [{"path": "website/.git/config", "content": "unsafe"}],
+            [{"path": "website/index.html", "delete": False}],
+            [{"path": "website/index.html", "content": "x", "command": "some command"}],
+            [{"path": "website/index.html", "content": "x"}, {"path": "website/INDEX.html", "content": "y"}],
+        ):
+            with self.subTest(changes=changes), self.assertRaisesRegex(CodingAgentError, "during validation"):
+                self.codex.return_value = _proposal(changes)
+                self.run_issue()
+        self.assert_no_publication()
+
+    def test_validates_additions_and_deletions_in_dry_run(self):
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([
+            {"path": "website/index.html", "delete": True},
+            {"path": "website/assets/new.txt", "content": "new file"},
+        ])
+        self.run_issue(dry_run=True)
+        self.assert_no_publication()
+        self.assertEqual(self.records()[-1]["status"], "validated")
+
     def test_symbolic_link_is_rejected_without_following_it(self):
         lstat = Path.lstat
 
@@ -307,20 +331,23 @@ class CodingAgentTests(unittest.TestCase):
 
 
 class IsolationRegressionTests(unittest.TestCase):
-    def test_runner_passes_only_explicit_environment_and_keeps_node_entry(self):
-        env = {"CODEX_HOME": "isolated", "CODEX_API_KEY": "dedicated"}
+    def test_runner_keeps_node_entry_and_filters_the_coding_environment(self):
         with (
+            patch.dict(os.environ, {
+                "CODEX_HOME": "existing", "CODEX_API_KEY": "filtered", "OPENAI_API_KEY": "filtered",
+                "CODEX_ACCESS_TOKEN": "filtered", "GITHUB_TOKEN": "filtered", "UNRELATED_SECRET": "filtered",
+            }),
             patch("agents.utils.codex_runner._codex_command", return_value=["node", "codex.js"]),
             patch("agents.utils.codex_runner.subprocess.run") as launch,
         ):
             launch.return_value = subprocess.CompletedProcess([], 0, b'{"type":"turn.completed"}\n', b"")
-            self.assertTrue(run_codex("prompt", sandbox="workspace-write", isolated_env=env).succeeded)
+            self.assertTrue(run_codex("prompt", sandbox="read-only").succeeded)
         args = launch.call_args.args[0]
         self.assertEqual(args[:2], ["node", "codex.js"])
-        self.assertIn('--skip-git-repo-check', args)
-        self.assertIn('shell_environment_policy.inherit="none"', args)
-        self.assertIn('cli_auth_credentials_store="ephemeral"', args)
-        self.assertEqual(launch.call_args.kwargs["env"], env)
+        env = launch.call_args.kwargs["env"]
+        self.assertEqual(env["CODEX_HOME"], "existing")
+        for name in ("CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "GITHUB_TOKEN", "UNRELATED_SECRET"):
+            self.assertNotIn(name, env)
         self.assertFalse(launch.call_args.kwargs["shell"])
 
     def test_git_authentication_is_scoped_to_push_and_destination(self):

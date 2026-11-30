@@ -4,10 +4,11 @@ import json
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import UUID, uuid4
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PROMPT = "Reply with AUDIT_TEST_OK. Do not execute any commands."
+PROMPT = 'Return only this JSON: {"status": "AUDIT_TEST_OK"}. Do not use any tools.'
 EXPECTED_REPLY = "AUDIT_TEST_OK"
 SYNTHETIC_ISSUE = 990001
 
@@ -31,25 +32,22 @@ def main() -> int:
     # Direct script execution puts tests/ on sys.path. Use the local project modules.
     sys.path.insert(0, str(REPO_ROOT))
     from agents.utils.audit_logger import AgentIdentity, AuditAction, AuditLogger
-    from agents.utils.codex_runner import ExecutionError, run_codex
+    from agents.utils.codex_runner import ExecutionError, parse_final_json, run_codex
 
     print("Running live Codex integration check (60-second timeout).", flush=True)
-    result = run_codex(PROMPT, cwd=REPO_ROOT, sandbox="read-only", timeout_seconds=60)
+    with TemporaryDirectory(prefix="software-factory-integration-") as directory:
+        result = run_codex(PROMPT, cwd=Path(directory), sandbox="read-only", timeout_seconds=60)
     errors = ", ".join(error.value for error in result.errors) or "none"
     checks = [_report(
         f"Codex execution (exit code {result.exit_code}, errors: {errors})",
         result.succeeded,
     )]
 
-    response = ""
-    for event in result.events:
-        item = event.get("item")
-        if event.get("type") != "item.completed" or not isinstance(item, dict):
-            continue
-        text = item.get("text")
-        if item.get("type") == "agent_message" and isinstance(text, str):
-            response = text
-    checks.append(_report(f"Final agent response contains {EXPECTED_REPLY}", response.strip() == EXPECTED_REPLY))
+    try:
+        response = parse_final_json(result, max_length=1000)
+    except (ValueError, RecursionError):
+        response = None
+    checks.append(_report("Final structured agent response matches", response == {"status": EXPECTED_REPLY}))
 
     agent = AgentIdentity.CODING
     directory = REPO_ROOT / "audit" / "local" / f"integration-{uuid4()}"

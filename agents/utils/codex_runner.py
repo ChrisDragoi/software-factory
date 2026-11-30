@@ -14,26 +14,22 @@ from typing import Literal
 SandboxMode = Literal["read-only", "workspace-write"]
 
 
-_SYSTEM_ENV = ("PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL")
+_LOCAL_ENV = (
+    "PATH", "HOME", "USERPROFILE", "CODEX_HOME", "SystemRoot", "WINDIR",
+    "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+    "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG", "LC_ALL",
+    "TEMP", "TMP", "TMPDIR",
+)
+_DISABLED_FEATURES = (
+    "shell_tool", "shell_snapshot", "hooks", "apps", "plugins", "remote_plugin",
+    "browser_use", "in_app_browser", "computer_use", "view_image",
+    "image_generation", "skill_mcp_dependency_install", "code_mode_host", "multi_agent_v2",
+)
 
 
-class IsolatedAuthRequired(RuntimeError):
-    """The dedicated Codex API key is unavailable."""
-
-
-def isolated_codex_env(runtime: Path) -> dict[str, str]:
-    """Build a fresh CLI environment without ambient authentication."""
-    env = {key: os.environ[key] for key in _SYSTEM_ENV if key in os.environ}
-    key = os.environ.get("CODEX_API_KEY") or os.environ.get("OPENAI_API_KEY")
-    if not key or not key.strip():
-        raise IsolatedAuthRequired("Set CODEX_API_KEY for the isolated runner; personal Codex login reuse is unavailable")
-    env["CODEX_API_KEY"] = key
-    for key in (
-        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME", "XDG_CACHE_HOME", "CODEX_HOME", "TEMP", "TMP", "TMPDIR",
-    ):
-        env[key] = str(runtime)
-    return env
+def _local_codex_env() -> dict[str, str]:
+    """Keep login-store locations and platform plumbing, excluding credential variables."""
+    return {name: os.environ[name] for name in _LOCAL_ENV if name in os.environ}
 
 
 class ExecutionError(str, Enum):
@@ -99,6 +95,29 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError("Nonstandard JSON constant")
 
 
+def _unique_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON keys")
+    return result
+
+
+def parse_final_json(result: CodexResult, *, max_length: int) -> object:
+    """Parse only the final agent message from a completed turn."""
+    final = None
+    completed = False
+    for event in result.events:
+        item = event.get("item")
+        if event.get("type") == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message":
+            final = item.get("text")
+            completed = False
+        elif event.get("type") == "turn.completed":
+            completed = True
+    if not result.succeeded or not completed or not isinstance(final, str) or len(final) > max_length:
+        raise ValueError("Missing or oversized final response")
+    return json.loads(final, object_pairs_hook=_unique_json_keys, parse_constant=_reject_json_constant)
+
+
 def _parse_events(stdout: str, errors: list[ExecutionError]) -> tuple[dict[str, object], ...]:
     events: list[dict[str, object]] = []
     for line in stdout.split("\n"):
@@ -121,8 +140,6 @@ def run_codex(
     cwd: Path | str | None = None,
     sandbox: SandboxMode = "read-only",
     timeout_seconds: float = 120,
-    isolated_env: dict[str, str] | None = None,
-    allow_shell: bool = True,
 ) -> CodexResult:
     """Send a prompt over UTF-8 stdin and return captured output and diagnostics."""
     if sandbox not in ("read-only", "workspace-write"):
@@ -139,24 +156,23 @@ def run_codex(
     try:
         command = [
             *_codex_command(),
+            "-c", 'forced_login_method="chatgpt"',
+            "-c", 'cli_auth_credentials_store="auto"',
+            "-c", 'model_provider="openai"',
+            "-c", 'shell_environment_policy.inherit="none"',
+            "-c", 'web_search="disabled"',
+            "-c", "mcp_servers={}",
+            "-c", "skills.bundled.enabled=false",
+            "-c", "skills.include_instructions=false",
+            "-c", "project_doc_max_bytes=0",
+            "-c", "sandbox_workspace_write.network_access=false",
+            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            *[argument for feature in _DISABLED_FEATURES for argument in ("--disable", feature)],
             "--ask-for-approval", "never",
-            "exec", "--sandbox", sandbox, "--json", "-",
+            "exec", "--sandbox", sandbox, "--json",
+            "--ignore-user-config", "--skip-git-repo-check", "--ephemeral", "-",
         ]
-        process_options = {}
-        if isolated_env is not None:
-            options_index = command.index("--ask-for-approval")
-            command[options_index:options_index] = [
-                "-c", 'cli_auth_credentials_store="ephemeral"',
-                "-c", 'shell_environment_policy.inherit="none"',
-                "-c", "sandbox_workspace_write.network_access=false",
-                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-            ]
-            command[-1:-1] = ["--skip-git-repo-check", "--ephemeral"]
-            process_options["env"] = isolated_env
-        if not allow_shell:
-            options_index = command.index("--ask-for-approval")
-            command[options_index:options_index] = ["--disable", "shell_tool"]
         completed = subprocess.run(
             command,
             input=prompt_bytes,
@@ -165,7 +181,7 @@ def run_codex(
             timeout=timeout_seconds,
             check=False,
             shell=False,
-            **process_options,
+            env=_local_codex_env(),
         )
         exit_code = completed.returncode
         raw_stdout, raw_stderr = completed.stdout, completed.stderr

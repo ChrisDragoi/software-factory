@@ -131,6 +131,12 @@ class TestCalculator(unittest.TestCase):
         self.press("Subtract", "0", "Decimal point", "3", "Equals")
         expect(self.display).to_have_text("0")
 
+    def test_decimal_product_cancels_when_subtracting_same_value(self):
+        self.press("0", "Decimal point", "1", "Multiply", "0", "Decimal point", "2", "Equals")
+        expect(self.display).to_have_text("0.02")
+        self.press("Subtract", "0", "Decimal point", "0", "2", "Equals")
+        expect(self.display).to_have_text("0")
+
     def test_sequential_calculations_use_result_before_display_rounding(self):
         self.press("1", "Divide", "3", "Equals")
         expect(self.display).to_have_text("0.333333333333333")

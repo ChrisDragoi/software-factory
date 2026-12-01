@@ -6,7 +6,7 @@ const operatorButtons = keypad.querySelectorAll("[data-operator]");
 const operations = {
   add: (left, right) => addDecimals(left, right),
   subtract: (left, right) => addDecimals(left, -right),
-  multiply: (left, right) => left * right,
+  multiply: multiplyDecimals,
   divide: (left, right) => left / right,
 };
 
@@ -66,16 +66,30 @@ function editableDecimal(text) {
   return sign + digits.slice(0, point) + "." + digits.slice(point);
 }
 
+function decimalParts(value) {
+  const [whole, fraction = ""] = editableDecimal(String(value)).split(".");
+  return { integer: BigInt(whole + fraction), scale: fraction.length };
+}
+
 function addDecimals(left, right) {
   if (!Number.isFinite(left) || !Number.isFinite(right)) return left + right;
 
   // Align the decimal places and add exactly before converting back to Number.
-  const [leftWhole, leftFraction = ""] = editableDecimal(String(left)).split(".");
-  const [rightWhole, rightFraction = ""] = editableDecimal(String(right)).split(".");
-  const scale = Math.max(leftFraction.length, rightFraction.length);
-  const leftInteger = BigInt(leftWhole + leftFraction.padEnd(scale, "0"));
-  const rightInteger = BigInt(rightWhole + rightFraction.padEnd(scale, "0"));
+  const first = decimalParts(left);
+  const second = decimalParts(right);
+  const scale = Math.max(first.scale, second.scale);
+  const leftInteger = first.integer * 10n ** BigInt(scale - first.scale);
+  const rightInteger = second.integer * 10n ** BigInt(scale - second.scale);
   return Number(`${leftInteger + rightInteger}e-${scale}`);
+}
+
+function multiplyDecimals(left, right) {
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return left * right;
+
+  const first = decimalParts(left);
+  const second = decimalParts(right);
+  const product = first.integer * second.integer;
+  return Number(`${product}e-${first.scale + second.scale}`);
 }
 
 function setResult(value, editable = false) {

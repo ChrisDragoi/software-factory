@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calculator | My Website</title>
+  <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="calculator.css">
+  <script src="calculator.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-content">
+      <h1>My Website</h1>
+      <nav aria-label="Main navigation">
+        <ul>
+          <li><a href="index.html">Home</a></li>
+          <li><a href="index.html#about">About</a></li>
+          <li><a href="index.html#contact">Contact</a></li>
+          <li><a href="calculator.html" aria-current="page">Calculator</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="calculator" aria-labelledby="calculator-title">
+      <h2 id="calculator-title">Calculator</h2>
+      <output class="calculator-display" aria-label="Calculator display" aria-atomic="true">0</output>
+      <div class="calculator-keys">
+        <button type="button" data-action="clear" aria-label="AC (All clear)">AC</button>
+        <button type="button" data-action="delete" aria-label="DEL (Delete last digit)">DEL</button>
+        <button type="button" data-action="percent" aria-label="Percent">%</button>
+        <button type="button" data-operator="divide" aria-label="Divide" aria-pressed="false">÷</button>
+        <button type="button" data-digit="7">7</button>
+        <button type="button" data-digit="8">8</button>
+        <button type="button" data-digit="9">9</button>
+        <button type="button" data-operator="multiply" aria-label="Multiply" aria-pressed="false">×</button>
+        <button type="button" data-digit="4">4</button>
+        <button type="button" data-digit="5">5</button>
+        <button type="button" data-digit="6">6</button>
+        <button type="button" data-operator="subtract" aria-label="Subtract" aria-pressed="false">−</button>
+        <button type="button" data-digit="1">1</button>
+        <button type="button" data-digit="2">2</button>
+        <button type="button" data-digit="3">3</button>
+        <button type="button" data-operator="add" aria-label="Add" aria-pressed="false">+</button>
+        <button type="button" data-action="sign" aria-label="Toggle sign">±</button>
+        <button type="button" data-digit="0">0</button>
+        <button type="button" data-digit="." aria-label="Decimal point">.</button>
+        <button type="button" data-action="equals" aria-label="Equals">=</button>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">&copy; My Website</div>
+  </footer>
+</body>
+</html>

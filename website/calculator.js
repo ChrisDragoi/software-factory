@@ -4,8 +4,8 @@ const display = document.querySelector(".calculator-display");
 const keypad = document.querySelector(".calculator-keys");
 const operatorButtons = keypad.querySelectorAll("[data-operator]");
 const operations = {
-  add: (left, right) => left + right,
-  subtract: (left, right) => left - right,
+  add: (left, right) => addDecimals(left, right),
+  subtract: (left, right) => addDecimals(left, -right),
   multiply: (left, right) => left * right,
   divide: (left, right) => left / right,
 };
@@ -64,6 +64,18 @@ function editableDecimal(text) {
   if (point <= 0) return sign + "0." + "0".repeat(-point) + digits;
   if (point >= digits.length) return sign + digits.padEnd(point, "0");
   return sign + digits.slice(0, point) + "." + digits.slice(point);
+}
+
+function addDecimals(left, right) {
+  if (!Number.isFinite(left) || !Number.isFinite(right)) return left + right;
+
+  // Align the decimal places and add exactly before converting back to Number.
+  const [leftWhole, leftFraction = ""] = editableDecimal(String(left)).split(".");
+  const [rightWhole, rightFraction = ""] = editableDecimal(String(right)).split(".");
+  const scale = Math.max(leftFraction.length, rightFraction.length);
+  const leftInteger = BigInt(leftWhole + leftFraction.padEnd(scale, "0"));
+  const rightInteger = BigInt(rightWhole + rightFraction.padEnd(scale, "0"));
+  return Number(`${leftInteger + rightInteger}e-${scale}`);
 }
 
 function setResult(value, editable = false) {

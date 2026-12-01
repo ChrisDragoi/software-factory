@@ -125,6 +125,12 @@ class TestCalculator(unittest.TestCase):
         self.press("Subtract", *"1000000000000000", "Equals")
         expect(self.display).to_have_text("1")
 
+    def test_sequential_decimal_addition_and_subtraction_cancel(self):
+        self.press("0", "Decimal point", "1", "Add", "0", "Decimal point", "2", "Equals")
+        expect(self.display).to_have_text("0.3")
+        self.press("Subtract", "0", "Decimal point", "3", "Equals")
+        expect(self.display).to_have_text("0")
+
     def test_sequential_calculations_use_result_before_display_rounding(self):
         self.press("1", "Divide", "3", "Equals")
         expect(self.display).to_have_text("0.333333333333333")

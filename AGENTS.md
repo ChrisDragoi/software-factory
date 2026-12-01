@@ -6,6 +6,7 @@ for developing and maintaining a static website.
 
 ## Repository boundaries
 - website/: product source code.
+- tests/website/features/: ticket-specific unittest and Playwright tests.
 - agents/: agent implementation and prompts.
 - .github/: CI/CD infrastructure.
 - security/: security policies.
@@ -19,10 +20,16 @@ for developing and maintaining a static website.
 - Never deploy directly to production.
 - Never expose credentials, tokens or secrets.
 - Never modify security policies or CI/CD workflows.
-- Do not modify files outside website/ when solving
-  product tickets.
+- Product tickets may change only website/ and tests/website/features/.
+- Add or update a discoverable feature test that asserts the ticket's
+  acceptance criteria. Keep existing coverage for earlier tickets.
+- General tests, the CI runner and workflows, agents and configuration,
+  security settings, and dependency files are protected from product changes.
+- Reviewers must request changes for missing, trivial, or misleading tests.
+  An empty feature suite cannot satisfy a product ticket's test requirement.
 - Use exact dependency versions and maintain lockfiles.
-- Run the required checks before submitting changes.
+- Run required checks through CI. Coding and Review Agents must not execute
+  generated test code in their workspaces. CI runs feature tests in isolation.
 
 ## Pull requests
 Each pull request must include:

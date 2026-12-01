@@ -15,7 +15,7 @@ Each request starts a fresh, ephemeral conversation in a temporary read-only
 workspace. The runner skips personal CLI configuration and disables shell
 tools, plugins, hooks, and web and browser tools. It starts with an empty MCP
 configuration. The Coding Agent receives website files and issue data through
-its prompt and proposes UTF-8 file replacements or deletions as JSON. Python
+its prompt and proposes UTF-8 product and feature-test file replacements or deletions as JSON. Python
 validates and applies those changes. The independent Review Agent consumes
 GitHub patches and returns a structured review.
 
@@ -60,3 +60,126 @@ issue and PR, runs Codex, and records the result locally. It skips App token
 exchange and review publication. Private repository reads still need a
 suitable read token in `GITHUB_TOKEN`. An installation or permission mismatch
 on publication is reported through the existing publish audit stage.
+
+
+
+## Milestone 1 CI
+
+From the repository root in PowerShell with CPython 3.13:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --no-deps -r requirements-ci.txt
+.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m playwright install chromium
+.\.venv\Scripts\python.exe -B tests/run_ci_suite.py infrastructure
+.\.venv\Scripts\python.exe -B tests/run_ci_suite.py static
+.\.venv\Scripts\python.exe -B tests/run_ci_suite.py browser
+```
+
+All three suites are mandatory. The infrastructure suite discovers
+`tests/test_*.py`. The authenticated `tests/integration_codex.py` smoke
+test is run separately. Static tests parse HTML and CSS and resolve local
+references. Chromium serves the website on a temporary loopback port and
+checks the homepage on desktop and mobile.
+
+The workflow runs on pull requests targeting `main` and on manual
+dispatch. PR runs test GitHub's synthetic merge commit. Manual runs test
+the selected ref. The hosted runner uses a read-only contents token,
+disables checkout credential persistence, and passes no repository
+secrets to the tests. After the first GitHub run, select **CI Gate** as a
+required status check in the branch protection rule or ruleset for
+`main`. See [GitHub's protected branch documentation](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging).
+
+Each run attempts to publish `ci-test-report.json` in the
+`ci-test-report-<sha>` artifact for 14 days. The artifact name uses the
+PR head SHA on PR runs and the selected commit SHA on manual runs.
+The versioned JSON contains the event, run ID and attempt, PR head SHA
+(null for manual dispatch), actual checked-out commit SHA (null if
+checkout could not be verified), and the three suite outcomes. Use the
+GitHub job conclusion along with the report when evaluating a run.
+
+
+### Ticket-specific feature tests
+
+The Coding Agent proposes product changes under `website/` and feature-test
+changes under `tests/website/features/`. Website changes require a new or
+updated feature test module. The independent Review Agent checks the
+patches against each ticket's acceptance criteria and requests changes for
+missing, trivial, or misleading coverage.
+
+Feature tests are discovered by unittest in `tests/website/features/`. Use
+`test_*.py` modules and add `__init__.py` to nested test packages. Keep tests
+focused on observable acceptance criteria. For browser tests, serve the real
+`website/` from a loopback HTTP server and use the pinned Playwright Chromium.
+Unit tests can also check the source directly when that verifies the criterion.
+
+Run feature tests you trust locally after following the CI setup above.
+
+```powershell
+.\.venv\Scripts\python.exe -B tests/run_ci_suite.py features
+```
+
+CI runs generated Python in a digest-pinned Playwright container without
+external networking, credentials, or writable repository mounts. The container
+can use loopback and temporary storage. It receives the website, feature files,
+the test runner and preinstalled Python toolchain as read-only inputs. General
+checks and evidence publication run on the host. The evidence includes
+`feature_tests` with the CI step outcome and a result. An absent or empty
+directory records `empty`. Failures, skips, runner errors and skipped CI
+execution block **CI Gate**. Test code is responsible for making meaningful
+assertions, so passing CI still requires independent acceptance-criteria review.
+
+### Secret scanning
+
+CI downloads Gitleaks 8.30.1 from its [official release](https://github.com/gitleaks/gitleaks/releases/tag/v8.30.1)
+and verifies the Linux archive against a pinned SHA-256. It scans the checked-out
+files and all history reachable from the tested commit, including merge diffs.
+Gitleaks uses its built-in rules and disregards inline allow comments. CI logs
+and the JSON evidence contain only outcomes. Both scans must report `clean`
+for **CI Gate** to pass. The `secret_scan` field records the step outcome and
+the `worktree` and `history` results (`clean`, `detected`, `error`, or
+`skipped`). If setup fails before either scan, the step records failure and the
+unrun scans are marked skipped.
+
+Run the following from the repository root in PowerShell on Windows x64.
+The file scan includes tracked and non-ignored untracked working files. The
+history scan follows `HEAD`.
+
+```powershell
+$version = '8.30.1'
+$asset = "gitleaks_${version}_windows_x64.zip"
+$scanDir = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+New-Item -ItemType Directory -Path $scanDir | Out-Null
+$archive = Join-Path $scanDir $asset
+Invoke-WebRequest -UseBasicParsing "https://github.com/gitleaks/gitleaks/releases/download/v$version/$asset" -OutFile $archive
+if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') {
+    throw 'Gitleaks archive checksum mismatch'
+}
+Expand-Archive $archive -DestinationPath $scanDir
+$gitleaks = Join-Path $scanDir 'gitleaks.exe'
+& $gitleaks version
+if ((git rev-parse --is-shallow-repository) -ne 'false') { throw 'Fetch full Git history before scanning' }
+if (Test-Path -LiteralPath '.gitleaksignore') { throw 'Repository .gitleaksignore is unsupported by CI' }
+$config = Join-Path $scanDir 'default.toml'
+Set-Content -LiteralPath $config -Encoding ascii -Value '[extend]', 'useDefault = true'
+$tree = Join-Path $scanDir 'tree'
+New-Item -ItemType Directory -Path $tree | Out-Null
+$paths = git -c core.quotepath=false ls-files --cached --others --exclude-standard | Select-Object -Unique
+if ($LASTEXITCODE -ne 0) { throw 'Could not list repository files' }
+foreach ($path in $paths) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $target = Join-Path $tree $path
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath $path -Destination $target -ErrorAction Stop
+    }
+}
+$scanArgs = @('--config', $config, '--gitleaks-ignore-path', $scanDir, '--ignore-gitleaks-allow', '--redact=100', '--exit-code', '23')
+& $gitleaks dir @scanArgs $tree
+$worktreeResult = $LASTEXITCODE
+& $gitleaks git @scanArgs '--log-opts=--full-history -m HEAD' .
+$historyResult = $LASTEXITCODE
+if ($worktreeResult -ne 0 -or $historyResult -ne 0) {
+    throw "Gitleaks failed (file scan $worktreeResult, history scan $historyResult). Exit 23 means findings."
+}
+```

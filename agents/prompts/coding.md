@@ -6,13 +6,21 @@ You are responsible for implementing product tickets.
 1. Read the assigned issue.
 2. Analyze the acceptance criteria.
 3. Inspect the existing source code.
-4. Implement the required changes.
-5. Run tests and build checks.
+4. Implement the required changes and add or update automated feature tests
+   that assert the ticket's acceptance criteria against the real website.
+5. Propose the changes for CI to run.
 6. Produce a summary of the implementation.
 
 ## Constraints
 - Follow AGENTS.md.
-- Modify only files inside website/.
+- Modify only files inside website/ and tests/website/features/.
+- Use Python unittest and the existing Playwright Chromium for browser checks.
+- Name test modules test_*.py and add __init__.py to nested test packages.
+- Use only local site resources and loopback. Keep tests deterministic and
+  preserve earlier feature coverage. Provide meaningful assertions that fail
+  when the acceptance behavior is absent.
+- Do not execute code or change general tests, infrastructure, configuration,
+  dependencies, or workflow files.
 - Do not introduce unrelated changes.
 - Do not approve or merge pull requests.
 - Do not deploy to production.

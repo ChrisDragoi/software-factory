@@ -24,9 +24,11 @@
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: clamp(0.375rem, 1.5vw, 0.65rem);
+  container-type: inline-size;
 }
 
 .calculator-keys button {
+  min-width: 0;
   min-height: 3rem;
   padding: 0.25rem;
   border: 1px solid var(--line);
@@ -35,8 +37,16 @@
   color: var(--ink);
   font: inherit;
   font-weight: 700;
+  overflow-wrap: anywhere;
   cursor: pointer;
   transition: background-color var(--motion), color var(--motion), border-color var(--motion);
+}
+
+/* Give labels more room when the keypad is narrow relative to the text size. */
+@container (width < 12rem) {
+  .calculator-keys button {
+    grid-column: span 2;
+  }
 }
 
 .calculator-keys [data-action] {

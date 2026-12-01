@@ -87,6 +87,60 @@ publishing. The reviewer sends Codex only a validated CI summary and
 evaluates the patch independently. Audit entries record CI verification
 status, run ID and attempt, and verified commit identifiers.
 
+
+### Revise a PR after the independent reviewer requests changes
+
+Use a clean local `main` checkout. In PowerShell, set the immutable GitHub
+user ID of the trusted Review App's bot account. Use the slug of the App
+that you installed for review publication.
+
+```powershell
+$appSlug = Read-Host 'Trusted Review App slug'
+$botLogin = [Uri]::EscapeDataString("${appSlug}[bot]")
+$bot = Invoke-RestMethod -UseBasicParsing "https://api.github.com/users/$botLogin"
+if ($bot.type -ne 'Bot' -or $bot.id -le 0) { throw 'Expected the trusted Review App bot' }
+$env:GITHUB_REVIEW_BOT_ID = [string]$bot.id
+$codingToken = Read-Host 'Coding Agent GitHub token' -AsSecureString
+$env:GITHUB_TOKEN = [System.Net.NetworkCredential]::new('', $codingToken).Password
+$issueNumber = [int](Read-Host 'Original issue number')
+$prNumber = [int](Read-Host 'Existing pull request number')
+
+# Optional validation run
+.\.venv\Scripts\python.exe -B -m agents.coding_agent $issueNumber --revise-pr $prNumber --dry-run
+
+# Push the correction to the same PR
+.\.venv\Scripts\python.exe -B -m agents.coding_agent $issueNumber --revise-pr $prNumber
+```
+
+Set `$issueNumber` and `$prNumber` to the original issue and existing PR
+numbers. Revision uses the Coding Agent's existing `GITHUB_TOKEN` to read
+the issue, PR and review history and, for publication, to fetch and update
+the branch. Use a token scoped to the repository with **Issues: Read**,
+**Pull requests: Read** and **Contents: Read and write** for the revision.
+Git uses the local checkout's configured `user.name` and `user.email`
+for the revision commit.
+
+1. After CI passes, run the independent Review Agent. If it publishes
+   **Changes requested**, leave the issue and PR open.
+2. Run revision mode for that issue and PR. It checks the original
+   agent-generated branch and `Closes #<issue>` link, and takes feedback
+   from the trusted bot's latest decisive review for the current PR head.
+   If a newer review superseded the feedback or the PR head changed,
+   obtain a fresh review after CI passes.
+3. Review the revision result. A successful push adds a fast-forward
+   commit to the same branch and triggers CI on the PR. Dry-run fetches
+   into a temporary detached checkout, validates the proposal, and
+   records the attempt locally.
+4. After the new **CI Gate** passes, restore the review read token with
+   **Actions: Read** and run the independent reviewer again for the same
+   issue and PR. Continue with the protected merge once the correction
+   is approved.
+
+The local audit log records `revise_pull_request` stages with the revision
+attempt ID, issue and PR numbers, review ID, previous SHA, and resulting
+commit SHA when a commit was created. A failed push can therefore have a
+resulting SHA for a commit that existed only in the temporary checkout.
+
 ## Milestone 1 CI
 
 From the repository root in PowerShell with CPython 3.13:

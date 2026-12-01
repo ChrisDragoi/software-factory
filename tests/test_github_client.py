@@ -69,6 +69,25 @@ class GitHubClientTests(unittest.TestCase):
         self.assertIsNone(request.get_header("Authorization"))
         self.assertEqual(self.open.call_args.kwargs["timeout"], 3.5)
 
+    def test_list_pr_reviews_paginates_without_following_external_links(self):
+        entry = {
+            "id": 29, "state": "CHANGES_REQUESTED", "commit_id": _SHA, "body": "Review text",
+            "user": {"id": 17, "type": "Bot"},
+        }
+        self.open.side_effect = [
+            _response([entry], link='<https://example.invalid/collect>; rel="next"'),
+            _response([dict(entry, id=30, state="PENDING", commit_id=None, user=None, body=None)]),
+        ]
+        reviews = self._authenticated_client().list_pull_request_reviews(8)
+        self.assertEqual(reviews, [
+            PullRequestReview(29, "CHANGES_REQUESTED", _SHA, "Review text", 17, "Bot"),
+            PullRequestReview(30, "PENDING", None),
+        ])
+        self.assertEqual(
+            [call.args[1].full_url for call in self.open.call_args_list],
+            [f"{_API}/pulls/8/reviews?per_page=100&page={page}" for page in (1, 2)],
+        )
+
     def test_get_pull_request(self):
         self.open.return_value = _response(_PR)
         self.assertEqual(

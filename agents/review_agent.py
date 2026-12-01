@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 
 from .utils.audit_logger import AgentIdentity, AuditAction, AuditLogger, ReviewStep
 from .utils.codex_runner import CodexResult, parse_final_json, run_codex
+from .utils.github_app_auth import GitHubAppAuth
 from .utils.github_client import GitHubClient, GitHubError, PullRequest, PullRequestFile
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -199,7 +200,9 @@ def review_pull_request(
         record("succeeded")
         if not dry_run:
             step = ReviewStep.PUBLISH
-            github.submit_review(pr_number, _VERDICTS[review.verdict], review.body(), pr.head_sha)
+            app_auth = GitHubAppAuth()
+            publisher = GitHubClient(token_provider=app_auth.get_token)
+            publisher.submit_review(pr_number, _VERDICTS[review.verdict], review.body(), pr.head_sha)
             record("succeeded")
 
         step = ReviewStep.COMPLETE

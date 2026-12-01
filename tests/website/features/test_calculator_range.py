@@ -83,3 +83,21 @@ class TestCalculatorRange(unittest.TestCase):
 
         self.press("AC (All clear)", *"9007199254740991", "Add", "Decimal point", "1", "Equals")
         expect(self.display).to_have_text("Number out of range")
+
+    def test_division_by_one_retains_fraction_near_range_limit(self):
+        self.press(*"9007199254740990", "Decimal point", "1", "Divide", "1", "Equals")
+        expect(self.display).to_have_text("9007199254740990.1")
+        self.press("Subtract", *"9007199254740990", "Equals")
+        expect(self.display).to_have_text("0.1")
+
+    def test_percent_retains_fraction_near_range_limit(self):
+        self.press(*"9007199254740990", "Decimal point", "1", "Percent")
+        expect(self.display).to_have_text("90071992547409.901")
+        self.press("Multiply", "1", "0", "0", "Equals")
+        expect(self.display).to_have_text("9007199254740990.1")
+
+    def test_repeating_quotient_rounds_display_and_retains_value(self):
+        self.press("2", "Toggle sign", "Divide", "3", "Equals")
+        expect(self.display).to_have_text("-0.666666666666667")
+        self.press("Multiply", "3", "Equals")
+        expect(self.display).to_have_text("-2")

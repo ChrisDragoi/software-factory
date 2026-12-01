@@ -157,3 +157,34 @@ class TestModernDesign(unittest.TestCase):
                 page.mouse.up()
             expect(equals).to_have_css("background-color", "rgb(32, 76, 176)")
             self.assert_text_contrast(page.get_by_role("status", name="Calculator display"))
+
+    def test_calculator_keyboard_focus_and_selected_operator_feedback(self):
+        with self.browser.new_context(reduced_motion="reduce") as context:
+            page = context.new_page()
+            page.goto(f"{self.site}/calculator.html")
+            nav = page.get_by_role("navigation", name="Main navigation")
+            for name in ("Home", "About", "Contact", "Calculator"):
+                page.keyboard.press("Tab")
+                expect(nav.get_by_role("link", name=name, exact=True)).to_be_focused()
+
+            clear = page.get_by_role("button", name="AC (All clear)", exact=True)
+            page.keyboard.press("Tab")
+            expect(clear).to_be_focused()
+            expect(clear).to_have_css("outline-style", "solid")
+            expect(clear).to_have_css("outline-width", "2px")
+            expect(clear).to_have_css("outline-color", "rgb(32, 76, 176)")
+
+            add = page.get_by_role("button", name="Add", exact=True)
+            page.get_by_role("button", name="6", exact=True).click()
+            add.click()
+            expect(add).to_have_attribute("aria-pressed", "true")
+            add.hover()
+            expect(add).to_have_css("background-color", "rgb(32, 76, 176)")
+            page.mouse.down()
+            try:
+                expect(add).to_have_attribute("aria-pressed", "true")
+                expect(add).to_have_css("background-color", "rgb(41, 32, 94)")
+                self.assert_text_contrast(add)
+            finally:
+                page.mouse.up()
+            expect(add).to_have_css("background-color", "rgb(32, 76, 176)")

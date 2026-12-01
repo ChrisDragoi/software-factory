@@ -43,6 +43,7 @@ class CodingStep(str, Enum):
     PREFLIGHT = "preflight"
     ISSUE = "issue"
     FEEDBACK = "feedback"
+    CI_RECOVERY = "ci_recovery"
     CHECKOUT = "checkout"
     WORKSPACE = "workspace"
     CODEX = "codex"
@@ -110,7 +111,7 @@ class AuditLogger:
             if type(revision) is not dict:
                 raise ValueError("Invalid revision audit metadata")
             for key, value in revision.items():
-                if key in ("pr_number", "review_id"):
+                if key in ("pr_number", "review_id", "run_id", "run_attempt"):
                     valid = type(value) is int and 0 < value <= 2**63 - 1
                 elif key == "revision_attempt_id":
                     valid = isinstance(value, str) and _THREAD_ID.fullmatch(value) is not None

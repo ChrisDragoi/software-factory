@@ -156,7 +156,7 @@ def _read_report(raw: bytes) -> dict:
     raise CiEvidenceError("CI evidence archive or JSON report is malformed or oversized.")
 
 
-def _validate_report(report: dict, run: dict, pr: PullRequest, website_changed: bool) -> str:
+def validate_report_identity(report: dict, run: dict, pr: PullRequest) -> None:
     fields = {
         "schema_version", "event", "run_id", "run_attempt", "pr_head_sha", "tested_sha",
         "suites", "feature_tests", "secret_scan",
@@ -170,6 +170,10 @@ def _validate_report(report: dict, run: dict, pr: PullRequest, website_changed: 
         or report["pr_head_sha"] != pr.head_sha or report["tested_sha"] != pr.merge_commit_sha
     ):
         raise CiEvidenceError("CI evidence schema, run attempt, or commit identities do not match.")
+
+
+def _validate_report(report: dict, run: dict, pr: PullRequest, website_changed: bool) -> str:
+    validate_report_identity(report, run, pr)
     if report["suites"] != _SUITES:
         raise CiEvidenceError("CI evidence does not show all mandatory suites passing.")
     feature = report["feature_tests"]
@@ -223,8 +227,8 @@ def _artifact(github: GitHubClient, run: dict, pr: PullRequest) -> tuple[int, st
     return artifact_id, digest, raw
 
 
-def verify_ci(github: GitHubClient, pr: PullRequest, *, website_changed: bool, audit: dict) -> CiEvidence:
-    """Verify fresh run metadata and artifact bytes, recording only validated identifiers."""
+def latest_ci_run(github: GitHubClient, pr: PullRequest, audit: dict) -> dict:
+    """Select the latest applicable run, regardless of its status or conclusion."""
     audit["pr_head_sha"] = pr.head_sha
     if not _sha(pr.merge_commit_sha):
         raise CiEvidenceError("GitHub has no current PR merge commit. Retry once CI can test the merge.", pending=True)
@@ -262,7 +266,10 @@ def verify_ci(github: GitHubClient, pr: PullRequest, *, website_changed: bool, a
         or not all(_id(run.get(key)) and run[key] == latest[key] for key in ("id", "run_number", "run_attempt"))
     ):
         raise CiEvidenceError("The latest CI run or attempt changed. Retry verification.")
-    _require_success(run, "Latest CI run")
+    return run
+
+
+def ci_gate_job(github: GitHubClient, pr: PullRequest, run: dict) -> dict:
     _verify_association(run, pr)
     jobs = [
         item for value in github.list_workflow_jobs(run["id"], run["run_attempt"])
@@ -277,9 +284,22 @@ def verify_ci(github: GitHubClient, pr: PullRequest, *, website_changed: bool, a
         or ("run_attempt" in job and (not _id(job["run_attempt"]) or job["run_attempt"] != run["run_attempt"]))
     ):
         raise CiEvidenceError("CI Gate job metadata does not match the selected run and attempt.")
-    _require_success(job, "CI Gate")
+    return job
+
+
+def read_ci_report(github: GitHubClient, run: dict, pr: PullRequest) -> tuple[int, str, dict]:
     artifact_id, digest, raw = _artifact(github, run, pr)
-    feature_result = _validate_report(_read_report(raw), run, pr, website_changed)
+    return artifact_id, digest, _read_report(raw)
+
+
+def verify_ci(github: GitHubClient, pr: PullRequest, *, website_changed: bool, audit: dict) -> CiEvidence:
+    """Verify fresh run metadata and artifact bytes, recording only validated identifiers."""
+    run = latest_ci_run(github, pr, audit)
+    _require_success(run, "Latest CI run")
+    job = ci_gate_job(github, pr, run)
+    _require_success(job, "CI Gate")
+    artifact_id, digest, report = read_ci_report(github, run, pr)
+    feature_result = _validate_report(report, run, pr, website_changed)
     audit["tested_sha"] = pr.merge_commit_sha
-    return CiEvidence(workflow_id, run["id"], run["run_attempt"], job["id"], artifact_id, digest,
+    return CiEvidence(run["workflow_id"], run["id"], run["run_attempt"], job["id"], artifact_id, digest,
                       pr.head_sha, pr.merge_commit_sha, feature_result)

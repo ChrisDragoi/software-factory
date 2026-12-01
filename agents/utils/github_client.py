@@ -18,6 +18,7 @@ _VERDICTS = {"APPROVE", "REQUEST_CHANGES", "COMMENT"}
 _NEXT_LINK = re.compile(r'<[^>]*>\s*;\s*rel="next"')
 _MAX_ACTIONS_JSON = 4 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 256 * 1024
+MAX_STEP_LOG_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
@@ -355,10 +356,22 @@ class GitHubClient:
 
     def download_artifact(self, artifact_id: int) -> bytes:
         _positive_number(artifact_id)
+        return self._download_actions_file(f"/actions/artifacts/{artifact_id}/zip", MAX_ARTIFACT_BYTES)
+
+    def download_step_log(self, job_id: int, step_number: int) -> bytes:
+        _positive_number(job_id)
+        _positive_number(step_number)
+        return self._download_actions_file(
+            f"/actions/jobs/{job_id}/steps/{step_number}/logs", MAX_STEP_LOG_BYTES,
+            api_version="2026-03-10",
+        )
+
+    def _download_actions_file(self, path: str, max_bytes: int, *, api_version: str = "2022-11-28") -> bytes:
         headers = self._headers()
         if "Authorization" not in headers:
             raise GitHubAuthenticationError("An Actions read token is required to download CI evidence")
-        request = Request(f"{self._base_url}/actions/artifacts/{artifact_id}/zip", headers=headers)
+        headers["X-GitHub-Api-Version"] = api_version
+        request = Request(self._base_url + path, headers=headers)
         location = ""
         failure = None
         try:
@@ -389,9 +402,9 @@ class GitHubClient:
                 raise ValueError("Unexpected artifact storage URL")
             request = Request(location, headers={"User-Agent": "software-factory"})
             with self._opener.open(request, timeout=self._timeout) as response:
-                raw = response.read(MAX_ARTIFACT_BYTES + 1)
-                if len(raw) > MAX_ARTIFACT_BYTES:
-                    raise GitHubResponseError("CI artifact exceeds the download size limit")
+                raw = response.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise GitHubResponseError("GitHub Actions download exceeds the size limit")
                 return raw
         except HTTPError as error:
             with error:

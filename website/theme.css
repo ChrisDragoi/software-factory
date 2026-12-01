@@ -1,0 +1,60 @@
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #121725;
+  --surface: #1c2335;
+  --ink: #f0f3ff;
+  --muted: #bec9df;
+  --line: #566580;
+  --purple: #c1a8ff;
+  --purple-soft: #33264f;
+  --blue: #a4c6ff;
+  --blue-soft: #263b56;
+  --teal: #86e6cf;
+  --mint-soft: #203d3b;
+  --hero-purple: #3a2968;
+  --hero-blue: #244578;
+  --hero-teal: #17515a;
+  --on-accent: #1a1631;
+  --on-hero-muted: #e0edff;
+  --shadow-card: 0 0.75rem 2rem rgb(6 9 20 / 40%);
+  background-color: var(--page);
+}
+
+[data-theme="dark"] .welcome,
+[data-theme="dark"] .calculator-keys [data-action="equals"]:active,
+[data-theme="dark"] .calculator-keys [aria-pressed="true"]:active {
+  color: var(--ink);
+}
+
+.theme-toggle:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  min-height: 2.75rem;
+  padding: 0.25rem clamp(0.45rem, 1.5vw, 0.875rem);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--purple-soft);
+  color: var(--purple);
+  font: 650 0.9375rem/1.6 var(--font-ui);
+  text-align: start;
+  cursor: pointer;
+  transition: background-color var(--motion), color var(--motion), border-color var(--motion);
+}
+
+.theme-toggle:hover {
+  border-color: var(--blue);
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+.theme-toggle:active {
+  border-color: var(--purple);
+  background: var(--purple);
+  color: var(--on-accent);
+}
+
+.theme-toggle [data-theme-icon] {
+  font-size: 1.2em;
+  line-height: 1;
+}

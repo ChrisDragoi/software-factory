@@ -11,6 +11,7 @@ const operations = {
 };
 
 let entry = "0";
+let entryValue = null;
 let stored = 0;
 let pending = null;
 let replaceEntry = false;
@@ -25,10 +26,15 @@ function render() {
 
 function clear() {
   entry = "0";
+  entryValue = null;
   stored = 0;
   pending = null;
   replaceEntry = false;
   error = "";
+}
+
+function currentValue() {
+  return entryValue ?? Number(entry);
 }
 
 function input(digit) {
@@ -36,27 +42,46 @@ function input(digit) {
     entry = "0";
     replaceEntry = false;
   }
+  if (digit === "." && entry.includes(".")) return;
+
+  entryValue = null;
   if (digit === ".") {
-    if (!entry.includes(".")) entry += ".";
+    entry += ".";
   } else {
     entry = entry === "0" ? digit : entry + digit;
   }
 }
 
-function setResult(value) {
+function editableDecimal(text) {
+  const [coefficient, exponent] = text.split("e");
+  if (exponent === undefined) return text;
+
+  const sign = coefficient.startsWith("-") ? "-" : "";
+  const [whole, fraction = ""] = coefficient.slice(sign.length).split(".");
+  const digits = whole + fraction;
+  const point = whole.length + Number(exponent);
+  if (point <= 0) return sign + "0." + "0".repeat(-point) + digits;
+  if (point >= digits.length) return sign + digits.padEnd(point, "0");
+  return sign + digits.slice(0, point) + "." + digits.slice(point);
+}
+
+function setResult(value, editable = false) {
   if (!Number.isFinite(value)) {
     error = "Number out of range";
     return;
   }
-  // Round away common floating-point artifacts before showing the result.
-  entry = String(Number(value.toPrecision(15)));
-  replaceEntry = true;
+  // Round the display to suppress common floating-point artifacts while keeping the operand precise.
+  const rounded = Number.isSafeInteger(value) ? value : Number(value.toPrecision(15));
+  const text = String(Number.isFinite(rounded) ? rounded : value);
+  entry = editable ? editableDecimal(text) : text;
+  entryValue = value;
+  replaceEntry = !editable;
 }
 
 function evaluate() {
   if (pending === null || entry === null) return;
 
-  const right = Number(entry);
+  const right = currentValue();
   if (pending === "divide" && right === 0) {
     error = "Cannot divide by zero";
   } else {
@@ -68,7 +93,11 @@ function evaluate() {
 function selectOperator(operator) {
   evaluate();
   if (error) return;
-  if (entry !== null) stored = Number(entry);
+  if (entry !== null) {
+    stored = currentValue();
+    // Keep the displayed left operand stable while waiting for the right operand.
+    entryValue = null;
+  }
   entry = null;
   pending = operator;
 }
@@ -78,6 +107,7 @@ function deleteDigit() {
   if (entry.includes("e")) return;
   entry = entry.slice(0, -1);
   if (entry === "" || entry === "-") entry = "0";
+  entryValue = null;
   replaceEntry = false;
 }
 
@@ -98,9 +128,10 @@ keypad.addEventListener("click", (event) => {
     evaluate();
   } else if (entry !== null) {
     if (action === "delete") deleteDigit();
-    if (action === "percent") setResult(Number(entry) / 100);
-    if (action === "sign" && Number(entry) !== 0) {
+    if (action === "percent") setResult(currentValue() / 100, pending !== null);
+    if (action === "sign" && currentValue() !== 0) {
       entry = entry.startsWith("-") ? entry.slice(1) : "-" + entry;
+      if (entryValue !== null) entryValue = -entryValue;
     }
   }
   render();

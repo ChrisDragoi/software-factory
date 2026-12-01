@@ -76,6 +76,26 @@ class TestCalculator(unittest.TestCase):
         self.press("Add", "4", "5", "DEL (Delete last digit)", "Equals")
         expect(self.display).to_have_text("16")
 
+    def test_percent_converted_right_operand_remains_editable(self):
+        self.press("1", "Add", "5", "0", "Percent")
+        expect(self.display).to_have_text("0.5")
+        self.press("2")
+        expect(self.display).to_have_text("0.52")
+        self.press("Equals")
+        expect(self.display).to_have_text("1.52")
+
+    def test_sequential_calculations_preserve_safe_integer_results(self):
+        self.press(*"1000000000000001", "Add", "0", "Equals")
+        expect(self.display).to_have_text("1000000000000001")
+        self.press("Subtract", *"1000000000000000", "Equals")
+        expect(self.display).to_have_text("1")
+
+    def test_sequential_calculations_use_result_before_display_rounding(self):
+        self.press("1", "Divide", "3", "Equals")
+        expect(self.display).to_have_text("0.333333333333333")
+        self.press("Multiply", "3", "Equals")
+        expect(self.display).to_have_text("1")
+
     def test_sequential_calculations_and_clear_pending_operation(self):
         self.press("1", "2", "Add", "8", "Equals")
         expect(self.display).to_have_text("20")

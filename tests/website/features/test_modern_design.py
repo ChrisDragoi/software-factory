@@ -1,5 +1,6 @@
 import functools
 import itertools
+import re
 import threading
 import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -97,16 +98,19 @@ class TestModernDesign(unittest.TestCase):
                 expect(page).to_have_url(f"{self.site}/index.html#contact")
                 expect(page.locator("#contact:target")).to_be_in_viewport()
 
-    def assert_text_contrast(self, element, surface=None):
+    def assert_text_contrast(self, element, surface=None, *, backgrounds=None):
         def luminance(rgb):
             channels = [int(channel) / 255 for channel in rgb.removeprefix("rgb(").removesuffix(")").split(", ")]
             linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
             return sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
 
         foreground = element.evaluate("node => getComputedStyle(node).color")
-        background = (surface if surface is not None else element).evaluate("node => getComputedStyle(node).backgroundColor")
-        dark, light = sorted((luminance(foreground), luminance(background)))
-        self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5, (foreground, background))
+        if backgrounds is None:
+            surface = element if surface is None else surface
+            backgrounds = (surface.evaluate("node => getComputedStyle(node).backgroundColor"),)
+        for background in backgrounds:
+            dark, light = sorted((luminance(foreground), luminance(background)))
+            self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5, (foreground, background))
 
     def test_shared_surfaces_palette_and_contrast(self):
         with self.browser.new_context(reduced_motion="reduce") as context:
@@ -125,17 +129,31 @@ class TestModernDesign(unittest.TestCase):
             welcome = page.get_by_role("region", name="Welcome")
             gradient = welcome.evaluate("node => getComputedStyle(node).backgroundImage")
             self.assertIn("linear-gradient", gradient)
-            self.assert_text_contrast(welcome.locator("p"), welcome)
+            stops = re.findall(r"rgb\(\d+, \d+, \d+\)", gradient)
+            self.assertEqual(len(stops), 3, gradient)
+            for text in (welcome.get_by_role("heading", name="Welcome"), welcome.locator("p")):
+                self.assert_text_contrast(text, backgrounds=stops)
 
-            page.get_by_role("link", name="Calculator", exact=True).click()
+            calculator_link = page.get_by_role("link", name="Calculator", exact=True)
+            zero_durations = re.compile(r"^0s(?:, 0s)*$")
+            expect(calculator_link).to_have_css("transition-duration", zero_durations)
+            calculator_link.click()
             expect(header).to_have_css("background-color", header_surface)
             panel = page.get_by_role("region", name="Calculator")
             expect(panel).to_have_css("border-radius", card_radius)
             expect(panel).to_have_css("background-color", card_surface)
             expect(panel).to_have_css("border-top-color", "rgb(82, 46, 176)")
             equals = page.get_by_role("button", name="Equals", exact=True)
+            expect(equals).to_have_css("transition-duration", zero_durations)
             self.assert_text_contrast(equals)
             equals.hover()
             expect(equals).to_have_css("background-color", "rgb(32, 76, 176)")
             self.assert_text_contrast(equals)
+            page.mouse.down()
+            try:
+                expect(equals).to_have_css("background-color", "rgb(41, 32, 94)")
+                self.assert_text_contrast(equals)
+            finally:
+                page.mouse.up()
+            expect(equals).to_have_css("background-color", "rgb(32, 76, 176)")
             self.assert_text_contrast(page.get_by_role("status", name="Calculator display"))

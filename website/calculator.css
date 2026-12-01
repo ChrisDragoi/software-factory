@@ -68,3 +68,7 @@
   background-color: var(--blue);
   color: var(--on-accent);
 }
+
+.calculator-keys [data-action="equals"]:active {
+  background-color: var(--hero-purple);
+}

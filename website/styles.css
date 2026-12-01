@@ -199,7 +199,7 @@ p {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :where(nav a, .calculator-keys button) {
-    transition-duration: 0s;
+  :root {
+    --motion: 0s ease;
   }
 }

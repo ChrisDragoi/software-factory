@@ -66,4 +66,5 @@
 .calculator-keys [data-action="equals"]:hover,
 .calculator-keys [aria-pressed="true"]:hover {
   background-color: var(--blue);
+  color: var(--on-accent);
 }

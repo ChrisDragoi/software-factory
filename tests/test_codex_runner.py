@@ -33,7 +33,7 @@ class CodexRunnerTests(unittest.TestCase):
         self.assertEqual(options["input"], "--dangerously-bypass-approvals-and-sandbox caf\u00e9".encode("utf-8"))
         self.assertTrue(options["capture_output"])
         self.assertIsNone(options["cwd"])
-        self.assertEqual(options["timeout"], 120)
+        self.assertEqual(options["timeout"], 300)
         self.assertFalse(options["check"])
         self.assertFalse(options["shell"])
         self.assertTrue(result.succeeded)

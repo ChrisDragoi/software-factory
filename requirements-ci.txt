@@ -1,0 +1,9 @@
+-r requirements.txt
+greenlet==3.5.6
+html5lib==1.1
+playwright==1.61.0
+pyee==13.0.1
+six==1.17.0
+tinycss2==1.4.0
+typing-extensions==4.16.0
+webencodings==0.6.1

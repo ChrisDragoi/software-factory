@@ -177,6 +177,9 @@ __pycache__/
 auth.json
 .codex/
 *.pem
+*.key
+*.p12
+*.pfx
 
 # Local logs
 *.log

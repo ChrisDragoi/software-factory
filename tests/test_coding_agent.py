@@ -20,6 +20,13 @@ _SHA = "a" * 40
 _ATTEMPT = UUID("00000000-0000-4000-8000-000000000011")
 _BRANCH = f"coding/issue-7-{_ATTEMPT.hex}"
 _PUSH_URL = "https://github.com/owner/repo.git"
+_FEATURE = {
+    "path": "tests/website/features/test_issue_7.py",
+    "content": "import unittest\nfrom pathlib import Path\n\n"
+               "class IssueTests(unittest.TestCase):\n"
+               "    def test_updated_page(self):\n"
+               "        self.assertIn('updated', Path('website/index.html').read_text())\n",
+}
 def _proposal(changes):
     return CodexResult(0, 0.1, (
         {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"changes": changes})}},
@@ -65,11 +72,12 @@ class CodingAgentTests(unittest.TestCase):
             (product / "index.html").write_bytes(b"original")
         if args[0] == "diff":
             self.assertEqual((root / "website" / "index.html").read_bytes(), b"updated")
-            return "website/index.html\0"
+            self.assertEqual((root / _FEATURE["path"]).read_text(), _FEATURE["content"])
+            return f"website/index.html\0{_FEATURE['path']}\0"
         return ""
 
     def generate(self, prompt, *, cwd, sandbox):
-        self.assertEqual({path.name for path in cwd.iterdir()}, {"website", "AGENTS.md"})
+        self.assertEqual({path.name for path in cwd.iterdir()}, {"website", "tests", "AGENTS.md"})
         self.assertEqual((cwd / "website" / "index.html").read_bytes(), b"original")
         self.assertEqual((cwd / "AGENTS.md").read_bytes(), b"Trusted instructions")
         self.assertFalse(cwd.is_relative_to(self.root))
@@ -81,7 +89,7 @@ class CodingAgentTests(unittest.TestCase):
         self.assertEqual(sandbox, "read-only")
         self.assertIn('"path": "website/index.html"', prompt)
         self.assertIn('"content": "original"', prompt)
-        return _proposal([{"path": "website/index.html", "content": "updated"}])
+        return _proposal([{"path": "website/index.html", "content": "updated"}, _FEATURE])
 
 
     def run_issue(self, *, dry_run=False, number=7):
@@ -101,7 +109,7 @@ class CodingAgentTests(unittest.TestCase):
     def test_success_and_pull_request(self):
         self.assertEqual(self.run_issue(), self.pull)
         self.github.get_issue.assert_called_once_with(7)
-        self.assertIn(("add", "-A", "--", "website/"), self.git_commands())
+        self.assertIn(("add", "-A", "--", "tests/website/features", "website"), self.git_commands())
         self.assertIn(("commit", "-m", "Implement website issue #7"), self.git_commands())
         self.assertIn(
             ("push", "--no-follow-tags", "--recurse-submodules=no", _PUSH_URL, f"HEAD:refs/heads/{_BRANCH}"),
@@ -230,7 +238,8 @@ class CodingAgentTests(unittest.TestCase):
 
     def test_unauthorized_changes_are_rejected(self):
         for name in ("outside.txt", "AGENTS.md", "website/.git", "website/.GIT/config",
-                     "website/.gitattributes", "website/.env"):
+                     "website/.gitattributes", "website/.env", "tests/run_ci_suite.py",
+                     "tests/website/test_static.py", "tests/website/features/test_issue_7.py"):
             with self.subTest(name=name):
                 def mutate(prompt, *, cwd, **options):
                     target = cwd / name
@@ -248,6 +257,17 @@ class CodingAgentTests(unittest.TestCase):
         for changes in (
             [{"path": "website/../escaped", "content": "unsafe"}],
             [{"path": "outside.txt", "content": "unsafe"}],
+            [{"path": "website/index.html", "content": "updated"}],
+            *(
+                [_FEATURE, {"path": path, "content": "unsafe"}]
+                for path in (
+                    "tests/website/test_browser.py", "tests/website/test_static.py",
+                    "tests/test_coding_agent.py", "tests/run_ci_suite.py",
+                    "tests/website/features/../test_static.py", "tests/website/FEATURES/test_7.py",
+                    ".github/workflows/ci.yml", "agents/prompts/review.md",
+                    "security/policy.txt", "requirements-ci.txt",
+                )
+            ),
             [{"path": "website/.git/config", "content": "unsafe"}],
             [{"path": "website/index.html", "delete": False}],
             [{"path": "website/index.html", "content": "x", "command": "some command"}],
@@ -263,10 +283,22 @@ class CodingAgentTests(unittest.TestCase):
         self.codex.return_value = _proposal([
             {"path": "website/index.html", "delete": True},
             {"path": "website/assets/new.txt", "content": "new file"},
+            _FEATURE,
         ])
         self.run_issue(dry_run=True)
         self.assert_no_publication()
         self.assertEqual(self.records()[-1]["status"], "validated")
+
+    def test_existing_feature_coverage_is_included_in_coding_context(self):
+        existing = self.root / "tests/website/features/test_earlier.py"
+        existing.parent.mkdir(parents=True)
+        existing.write_text("# Earlier feature regression", encoding="utf-8")
+        self.run_issue(dry_run=True)
+        prompt = self.codex.call_args.args[0]
+        self.assertIn('"feature_test_files"', prompt)
+        self.assertIn('"path": "tests/website/features/test_earlier.py"', prompt)
+        self.assertIn("# Earlier feature regression", prompt)
+        self.assert_no_publication()
 
     def test_symbolic_link_is_rejected_without_following_it(self):
         lstat = Path.lstat

@@ -18,6 +18,9 @@ _SHA = "a" * 40
 _PR = PullRequest(23, "Untrusted PR title", "Untrusted PR body", "open", "coding/issue-7", "main", _SHA)
 _ISSUE = Issue(7, "Untrusted issue title", "Acceptance criteria: display the title", "open", ())
 _FILE = PullRequestFile("website/index.html", "modified", 1, 1, 2, "@@ -1 +1 @@\n-old\n+new", None)
+_FEATURE_FILE = PullRequestFile(
+    "tests/website/features/test_issue_7.py", "added", 1, 0, 1, "@@ -0,0 +1 @@\n+test", None
+)
 _FINDING = {"file": _FILE.filename, "finding": "Missing test @mention", "recommended_fix": "Add a test"}
 _APPROVED = {"verdict": "APPROVED", "findings": []}
 
@@ -45,7 +48,7 @@ class ReviewAgentTests(unittest.TestCase):
         )
         self.github.get_issue.return_value = _ISSUE
         self.github.get_pull_request.return_value = _PR
-        self.github.get_pull_request_files.return_value = [_FILE]
+        self.github.get_pull_request_files.return_value = [_FILE, _FEATURE_FILE]
         self.codex = self.enterContext(patch("agents.review_agent.run_codex", return_value=_result(json.dumps(_APPROVED))))
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_TOKEN": "mock-github-credential", "GH_TOKEN": "mock-gh-credential",
@@ -109,6 +112,13 @@ class ReviewAgentTests(unittest.TestCase):
     def test_outside_paths_and_renames_are_rejected(self):
         for file in (
             replace(_FILE, filename=".github/workflows/deploy.yml"),
+            replace(_FILE, filename="tests/run_ci_suite.py"),
+            replace(_FILE, filename="tests/test_review_agent.py"),
+            replace(_FILE, filename="tests/website/test_static.py"),
+            replace(_FILE, filename="tests/website/test_browser.py"),
+            replace(_FILE, filename="tests/website/features/../test_static.py"),
+            replace(_FILE, filename="tests/website/features/.gitattributes"),
+            replace(_FEATURE_FILE, status="renamed", previous_filename="tests/website/test_static.py"),
             replace(_FILE, filename="website/../agents/review_agent.py"),
             replace(_FILE, filename="website/sub\\file.html"),
             replace(_FILE, status="renamed", previous_filename="README.md"),
@@ -118,6 +128,22 @@ class ReviewAgentTests(unittest.TestCase):
                 self.run_review()
         self.codex.assert_not_called()
         self.publisher.submit_review.assert_not_called()
+
+    def test_missing_feature_test_blocks_approval(self):
+        self.github.get_pull_request_files.return_value = [_FILE]
+        review = self.run_review()
+        self.assertEqual(review.verdict, "CHANGES_REQUIRED")
+        self.assertIn("lack a new or updated feature test", review.findings[0].finding)
+        self.publisher.submit_review.assert_called_once_with(23, "REQUEST_CHANGES", review.body(), _SHA)
+
+    def test_reviewer_can_flag_a_trivial_feature_test(self):
+        finding = dict(_FINDING, file=_FEATURE_FILE.filename)
+        self.codex.return_value = _result(json.dumps({"verdict": "CHANGES_REQUIRED", "findings": [finding]}))
+        review = self.run_review()
+        prompt = self.codex.call_args.args[0]
+        self.assertIn(_FEATURE_FILE.filename, prompt)
+        self.assertIn("trivial, or misleading coverage", prompt)
+        self.assertEqual(review.findings[0].file, _FEATURE_FILE.filename)
 
     def test_unavailable_or_partial_patch_is_rejected(self):
         for file in (replace(_FILE, patch=None), replace(_FILE, additions=2)):

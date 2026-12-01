@@ -1,1 +1,232 @@
-# Placeholder for pull request build and test checks.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: CI Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the event commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Record checked-out commit
+        id: revision
+        run: |
+          tested_sha="$(git rev-parse HEAD)"
+          test "$tested_sha" = "$GITHUB_SHA"
+          echo "sha=$tested_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Scan for secrets with Gitleaks
+        id: secrets
+        env:
+          GITLEAKS_VERSION: '8.30.1'
+          GITLEAKS_SHA256: '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb'
+        run: |
+          scratch="$(mktemp -d)"
+          asset="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            -o "$scratch/$asset" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$asset"
+          echo "$GITLEAKS_SHA256  $scratch/$asset" | sha256sum --check
+          tar -xzf "$scratch/$asset" -C "$scratch" gitleaks
+          test "$("$scratch/gitleaks" version)" = "$GITLEAKS_VERSION"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          if [[ -e .gitleaksignore || -L .gitleaksignore ]]; then
+            echo "Repository .gitleaksignore is unsupported by CI."
+            exit 1
+          fi
+          printf '[extend]\nuseDefault = true\n' > "$scratch/default.toml"
+          mkdir "$scratch/tree"
+          git checkout-index --all --prefix="$scratch/tree/"
+
+          scan() {
+            local mode="$1" code=0 result
+            shift
+            "$scratch/gitleaks" "$mode" --config "$scratch/default.toml" \
+              --gitleaks-ignore-path "$scratch" --ignore-gitleaks-allow \
+              --redact=100 --exit-code 23 "$@" >/dev/null 2>&1 || code=$?
+            case "$code" in
+              0) result=clean ;;
+              23) result=detected ;;
+              *) result=error ;;
+            esac
+            echo "$mode=$result" >> "$GITHUB_OUTPUT"
+            echo "Gitleaks $mode scan: $result"
+            [[ "$result" == clean ]]
+          }
+
+          failed=0
+          scan dir "$scratch/tree" || failed=1
+          scan git --log-opts='--full-history -m HEAD' . || failed=1
+          exit "$failed"
+
+      - name: Set up Python
+        id: python
+        if: ${{ !cancelled() && steps.revision.outcome == 'success' }}
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.13'
+
+      - name: Install pinned dependencies
+        id: dependencies
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          python -m pip install --only-binary=:all: --no-deps -r requirements-ci.txt
+          python -m pip check
+
+      - name: Run infrastructure unit tests
+        id: infrastructure
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: python -B tests/run_ci_suite.py infrastructure
+
+      - name: Run static website tests
+        id: static
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: python -B tests/run_ci_suite.py static
+
+      - name: Install Chromium and its system dependencies
+        id: chromium
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: python -m playwright install --with-deps chromium
+
+      - name: Run Chromium tests
+        id: browser
+        if: ${{ !cancelled() && steps.chromium.outcome == 'success' }}
+        run: python -B tests/run_ci_suite.py browser
+
+      - name: Run isolated feature tests
+        id: features
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        timeout-minutes: 5
+        shell: bash
+        env:
+          PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright/python:v1.61.0-noble@sha256:a9731514f24121d1dcd25d58d0a38146646d290a5998fd80d3e533e7b5e21c69
+        run: |
+          features=tests/website/features
+          for directory in website tests tests/website "$features"; do
+            if [[ -L "$directory" ]]; then
+              echo 'Feature test input directories must not be symbolic links.'
+              exit 1
+            fi
+          done
+          if [[ -e "$features" ]]; then
+            test -d "$features"
+            links="$(find "$features" -type l -print -quit)"
+            if [[ -n "$links" ]]; then
+              echo 'Feature test input files must not be symbolic links.'
+              exit 1
+            fi
+            candidates="$(find "$features" -name 'test_*.py' -print -quit)"
+          fi
+          if [[ -z "${candidates:-}" ]]; then
+            echo "result=empty" >> "$GITHUB_OUTPUT"
+            echo 'No feature test modules found.'
+            exit 0
+          fi
+
+          scratch="$(mktemp -d)"
+          code=0
+          docker --config "$scratch" run --rm --init --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 1000:1000 --log-driver none \
+            --cpus 2 --memory 2g --pids-limit 256 --shm-size 256m \
+            --tmpfs /tmp:exec,size=512m,mode=1777 \
+            --env HOME=/tmp --env PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+            --env LD_LIBRARY_PATH="$pythonLocation/lib" \
+            --mount "type=bind,source=$pythonLocation,target=$pythonLocation,readonly" \
+            --mount "type=bind,source=$PWD/website,target=/repo/website,readonly" \
+            --mount "type=bind,source=$PWD/$features,target=/repo/$features,readonly" \
+            --mount "type=bind,source=$PWD/tests/run_ci_suite.py,target=/repo/tests/run_ci_suite.py,readonly" \
+            --workdir /repo --entrypoint "$pythonLocation/bin/python" "$PLAYWRIGHT_IMAGE" \
+            -I -B /repo/tests/run_ci_suite.py features 2>&1 | tail -c 16384 >"$scratch/test.log" || code=$?
+          # Prevent test output from being interpreted as runner workflow commands.
+          fence="$(openssl rand -hex 32)"
+          echo "::stop-commands::$fence"
+          cat "$scratch/test.log"
+          echo
+          echo "::$fence::"
+          case "$code" in
+            0) result=success ;;
+            4) result=skipped_tests ;;
+            1) result=failure ;;
+            *) result=error ;;
+          esac
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      - name: Write test report
+        if: ${{ always() }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TESTED_SHA: ${{ steps.revision.outputs.sha }}
+          INFRASTRUCTURE: ${{ steps.infrastructure.outcome }}
+          STATIC: ${{ steps.static.outcome }}
+          BROWSER: ${{ steps.browser.outcome }}
+          FEATURE_STEP: ${{ steps.features.outcome }}
+          FEATURE_RESULT: ${{ steps.features.outputs.result }}
+          SECRET_STEP: ${{ steps.secrets.outcome }}
+          SECRET_WORKTREE: ${{ steps.secrets.outputs.dir }}
+          SECRET_HISTORY: ${{ steps.secrets.outputs.git }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          suites = {
+              name: os.environ[name.upper()] or "skipped"
+              for name in ("infrastructure", "static", "browser")
+          }
+          tested_sha = os.environ["TESTED_SHA"] or None
+          secret_scan = {
+              "outcome": os.environ["SECRET_STEP"] or "skipped",
+              "worktree": os.environ["SECRET_WORKTREE"] or "skipped",
+              "history": os.environ["SECRET_HISTORY"] or "skipped",
+          }
+          feature_tests = {
+              "outcome": os.environ["FEATURE_STEP"] or "skipped",
+              "result": os.environ["FEATURE_RESULT"] or "unavailable",
+          }
+          passed = (
+              bool(tested_sha)
+              and all(value == "success" for value in suites.values())
+              and feature_tests["outcome"] == "success"
+              and feature_tests["result"] in {"success", "empty"}
+              and secret_scan["outcome"] == "success"
+              and secret_scan["worktree"] == secret_scan["history"] == "clean"
+          )
+          report = {
+              "schema_version": 1,
+              "event": os.environ["GITHUB_EVENT_NAME"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+              "pr_head_sha": os.environ["PR_HEAD_SHA"] or None,
+              "tested_sha": tested_sha,
+              "suites": suites,
+              "secret_scan": secret_scan,
+              "feature_tests": feature_tests,
+          }
+          destination = Path(os.environ["RUNNER_TEMP"]) / "ci-test-report.json"
+          destination.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+          if not passed:
+              raise SystemExit("CI Gate requires a verified checkout, passing test suites, and clean secret scans.")
+          PY
+
+      - name: Publish test report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci-test-report-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/ci-test-report.json
+          if-no-files-found: error
+          retention-days: 14

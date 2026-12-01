@@ -52,6 +52,11 @@ function input(digit) {
   } else {
     entry = entry === "0" ? digit : entry + digit;
   }
+
+  if (Math.abs(Number(entry)) > Number.MAX_SAFE_INTEGER) {
+    error = "Input exceeds the supported number range";
+    pending = null;
+  }
 }
 
 function editableDecimal(text) {

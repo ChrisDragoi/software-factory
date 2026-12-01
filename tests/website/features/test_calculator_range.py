@@ -23,28 +23,63 @@ class TestCalculatorRange(unittest.TestCase):
         cls.browser = playwright.chromium.launch()
         cls.addClassCleanup(cls.browser.close)
 
+    def setUp(self):
+        self.page = self.browser.new_page()
+        self.addCleanup(self.page.close)
+        self.page.goto(self.url)
+        self.display = self.page.get_by_role("status", name="Calculator display")
+
+    def press(self, *names):
+        for name in names:
+            self.page.get_by_role("button", name=name, exact=True).click()
+
     def test_out_of_range_operands_show_error_and_clear_restores_calculation(self):
-        page = self.browser.new_page()
-        self.addCleanup(page.close)
-        page.goto(self.url)
-        display = page.get_by_role("status", name="Calculator display")
         range_error = "Input exceeds the supported number range"
 
-        def press(*names):
-            for name in names:
-                page.get_by_role("button", name=name, exact=True).click()
+        self.press(*"9007199254740993", "Subtract", *"9007199254740992", "Equals")
+        expect(self.display).to_have_text(range_error)
 
-        press(*"9007199254740993", "Subtract", *"9007199254740992", "Equals")
-        expect(display).to_have_text(range_error)
+        self.press("AC (All clear)")
+        expect(self.display).to_have_text("0")
+        self.press(*"9007199254740991")
+        expect(self.display).to_have_text("9007199254740991")
+        self.press("Subtract", *"9007199254740992", "Equals")
+        expect(self.display).to_have_text(range_error)
 
-        press("AC (All clear)")
-        expect(display).to_have_text("0")
-        press(*"9007199254740991")
-        expect(display).to_have_text("9007199254740991")
-        press("Subtract", *"9007199254740992", "Equals")
-        expect(display).to_have_text(range_error)
+        self.press("AC (All clear)")
+        expect(self.display).to_have_text("0")
+        self.press(*"9007199254740991", "Subtract", *"9007199254740990", "Equals")
+        expect(self.display).to_have_text("1")
 
-        press("AC (All clear)")
-        expect(display).to_have_text("0")
-        press(*"9007199254740991", "Subtract", *"9007199254740990", "Equals")
-        expect(display).to_have_text("1")
+    def test_out_of_range_result_shows_error_and_clear_restores_calculation(self):
+        self.press(*"9007199254740991", "Add", "2", "Equals")
+        expect(self.display).to_have_text("Number out of range")
+        self.press("Subtract", *"9007199254740991", "Equals")
+        expect(self.display).to_have_text("Number out of range")
+
+        self.press("AC (All clear)")
+        expect(self.display).to_have_text("0")
+        self.press(*"9007199254740990", "Add", "1", "Equals")
+        expect(self.display).to_have_text("9007199254740991")
+        self.press("Subtract", "1", "Equals")
+        expect(self.display).to_have_text("9007199254740990")
+
+    def test_fractional_operand_and_result_near_range_limit(self):
+        self.press(*"9007199254740990", "Decimal point", "1")
+        expect(self.display).to_have_text("9007199254740990.1")
+        self.press("Subtract", *"9007199254740990", "Equals")
+        expect(self.display).to_have_text("0.1")
+
+        self.press("Add", *"9007199254740990", "Equals")
+        expect(self.display).to_have_text("9007199254740990.1")
+        self.press("Multiply", "1", "Equals")
+        expect(self.display).to_have_text("9007199254740990.1")
+        self.press("Subtract", *"9007199254740990", "Equals")
+        expect(self.display).to_have_text("0.1")
+
+    def test_fraction_beyond_range_is_rejected_before_it_can_round_down(self):
+        self.press(*"9007199254740991", "Decimal point", "1")
+        expect(self.display).to_have_text("Input exceeds the supported number range")
+
+        self.press("AC (All clear)", *"9007199254740991", "Add", "Decimal point", "1", "Equals")
+        expect(self.display).to_have_text("Number out of range")

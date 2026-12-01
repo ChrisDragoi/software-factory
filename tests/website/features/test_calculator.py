@@ -83,7 +83,7 @@ class TestCalculator(unittest.TestCase):
         self.press("0", "Decimal point", *"00001", "Percent")
         expect(self.display).to_have_text("1e-7")
         self.press("DEL (Delete last digit)")
-        expect(self.display).to_have_text("0.0000000")
+        expect(self.display).to_have_text("0.000000")
         self.press("Add", "0", "Equals")
         expect(self.display).to_have_text("0")
 

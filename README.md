@@ -29,39 +29,63 @@ Run the shared authenticated smoke test with
 `python -B tests/integration_codex.py`. It submits a synthetic prompt and
 verifies the sanitized local audit record without contacting GitHub.
 
-## GitHub App for review publication
+## GitHub permissions and verified CI review
 
-Install the dedicated GitHub App on the target repository and grant it
-**Pull requests: Read and write**. The Review Agent signs a short-lived JWT
-using the App's RSA PEM private key and requests an installation token for
-the configured repository with pull-request write access. It keeps the token
-in memory and refreshes it within one minute of expiry. Review publication
-requires the App. The existing `GITHUB_TOKEN` path remains available to the
-Coding Agent and for authenticated review reads.
+Use a repository-scoped fine-grained token in `GITHUB_TOKEN` for review
+reads. Grant **Actions: Read** to retrieve workflow runs, attempt jobs and
+artifacts. For private repositories also grant **Pull requests: Read** and
+**Issues: Read** for the PR, its diff and the assigned issue. Keep the
+dedicated GitHub App on **Pull requests: Read and write** for review
+publication. Its permissions and repository-scoped installation token stay
+the same. The App credential and read token stay with the Python
+orchestrator. [GitHub artifact API](https://docs.github.com/en/rest/actions/artifacts#download-an-artifact)
 
-Keep the PEM outside the repository and restrict access to your local
-account. Use the App ID from the app settings and the installation ID from
-the app's installation settings. Keep the system clock synchronized for JWT
-validation. Configure and test from the repository root in PowerShell.
+Run from the repository root in PowerShell with CPython 3.13 and an existing
+Codex CLI subscription login. Use the actual PR and issue numbers when prompted.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r requirements.txt
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --no-deps -r requirements.txt
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 $env:GITHUB_REPOSITORY = 'ChrisDragoi/software-factory'
+$readToken = Read-Host 'GitHub token with Actions read access' -AsSecureString
+$env:GITHUB_TOKEN = [System.Net.NetworkCredential]::new('', $readToken).Password
+$prNumber = [int](Read-Host 'Pull request number')
+$issueNumber = [int](Read-Host 'Assigned issue number')
+.\.venv\Scripts\python.exe -B -m agents.review_agent $prNumber $issueNumber --dry-run
+```
+
+To publish the independent review, configure the GitHub App installation
+and run the reviewer without `--dry-run`. Keep the RSA PEM outside the
+repository and restrict access to your account.
+
+```powershell
 $env:GITHUB_APP_ID = Read-Host 'GitHub App ID'
 $env:GITHUB_APP_INSTALLATION_ID = Read-Host 'GitHub App installation ID'
 $env:GITHUB_APP_PRIVATE_KEY_PATH = Read-Host 'Absolute path to the GitHub App PEM'
-.\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
-.\.venv\Scripts\python.exe -B -m agents.review_agent 2 1 --dry-run
+.\.venv\Scripts\python.exe -B -m agents.review_agent $prNumber $issueNumber
 ```
 
-The unit tests use a generated test key and mock GitHub. Dry-run reads the
-issue and PR, runs Codex, and records the result locally. It skips App token
-exchange and review publication. Private repository reads still need a
-suitable read token in `GITHUB_TOKEN`. An installation or permission mismatch
-on publication is reported through the existing publish audit stage.
+The reviewer requires the latest applicable `pull_request` run of
+`.github/workflows/ci.yml` for the open PR targeting `main`. Its latest
+attempt must complete successfully, including **CI Gate**, and publish a
+valid, unexpired `ci-test-report-{PR_HEAD_SHA}` artifact. The report must
+match both the current PR head and GitHub's current synthetic merge SHA.
+It must show the infrastructure, static and browser suites passing, clean
+secret scans, and passing feature tests for website changes.
 
+A running CI attempt produces a retryable blocker. Missing PR associations
+(sometimes returned for forks), expired evidence, and inconsistent or failed
+runs block review. If the base branch moves, the reviewer requires fresh
+evidence for the current merge SHA. If a rerun does not publish an artifact
+for its current attempt, start a fresh PR-triggered run. Manual dispatch
+evidence does not apply to a PR review.
 
+Both modes verify CI before invoking Codex and recheck it after the review.
+Dry-run writes a local audit record without exchanging an App token or
+publishing. The reviewer sends Codex only a validated CI summary and
+evaluates the patch independently. Audit entries record CI verification
+status, run ID and attempt, and verified commit identifiers.
 
 ## Milestone 1 CI
 

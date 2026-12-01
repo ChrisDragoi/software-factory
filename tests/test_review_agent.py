@@ -1,9 +1,12 @@
 """Exercise review orchestration without contacting GitHub or Codex."""
 
+import hashlib
+import io
 import json
 import os
 import subprocess
 import unittest
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +18,10 @@ from agents.utils.codex_runner import CodexResult, ExecutionError, run_codex
 from agents.utils.github_client import GitHubAuthenticationError, GitHubError, Issue, PullRequest, PullRequestFile
 
 _SHA = "a" * 40
-_PR = PullRequest(23, "Untrusted PR title", "Untrusted PR body", "open", "coding/issue-7", "main", _SHA)
+_MERGE_SHA = "b" * 40
+_PR = PullRequest(23, "Untrusted PR title", "Untrusted PR body", "open", "coding/issue-7", "main",
+                  _SHA, _MERGE_SHA, 10, 10)
+_CI_PATH = ".github/workflows/ci.yml"
 _ISSUE = Issue(7, "Untrusted issue title", "Acceptance criteria: display the title", "open", ())
 _FILE = PullRequestFile("website/index.html", "modified", 1, 1, 2, "@@ -1 +1 @@\n-old\n+new", None)
 _FEATURE_FILE = PullRequestFile(
@@ -49,12 +55,64 @@ class ReviewAgentTests(unittest.TestCase):
         self.github.get_issue.return_value = _ISSUE
         self.github.get_pull_request.return_value = _PR
         self.github.get_pull_request_files.return_value = [_FILE, _FEATURE_FILE]
+        self.github.repository = "example/software-factory"
+        self.github.get_workflow.return_value = {"id": 31, "path": _CI_PATH, "state": "active"}
+        self.ci_run = {
+            "id": 81, "run_number": 19, "run_attempt": 2, "workflow_id": 31, "event": "pull_request",
+            "path": _CI_PATH, "head_sha": _SHA, "status": "completed", "conclusion": "success",
+            "repository": {"id": 10, "full_name": self.github.repository},
+            "head_repository": {"id": 10},
+            "pull_requests": [{
+                "number": 23, "head": {"sha": _SHA, "ref": _PR.head_branch, "repo": {"id": 10}},
+                "base": {"ref": "main", "repo": {"id": 10}},
+            }],
+            "raw_metadata": "untrusted-ci-metadata",
+        }
+        self.github.list_workflow_runs.return_value = [self.ci_run]
+        self.github.get_workflow_run.return_value = self.ci_run
+        self.job = {
+            "id": 91, "name": "CI Gate", "run_id": 81, "head_sha": _SHA,
+            "status": "completed", "conclusion": "success",
+        }
+        self.github.list_workflow_jobs.return_value = [self.job]
+        self.report = {
+            "schema_version": 1, "event": "pull_request", "run_id": 81, "run_attempt": 2,
+            "pr_head_sha": _SHA, "tested_sha": _MERGE_SHA,
+            "suites": {"infrastructure": "success", "static": "success", "browser": "success"},
+            "feature_tests": {"outcome": "success", "result": "success"},
+            "secret_scan": {"outcome": "success", "worktree": "clean", "history": "clean"},
+        }
+        self.set_report(self.report)
         self.codex = self.enterContext(patch("agents.review_agent.run_codex", return_value=_result(json.dumps(_APPROVED))))
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_TOKEN": "mock-github-credential", "GH_TOKEN": "mock-gh-credential",
             "CODEX_API_KEY": "mock-codex-api-key", "CODEX_ACCESS_TOKEN": "mock-ambient-login",
             "OPENAI_API_KEY": "mock-ambient-api-key", "CODEX_HOME": "mock-personal-directory",
         }))
+
+    def set_report(self, report, *, filename="ci-test-report.json"):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr(filename, json.dumps(report) if isinstance(report, dict) else report)
+        self.set_archive(stream.getvalue())
+
+    def set_archive(self, raw):
+        self.artifact = {
+            "id": 101, "name": f"ci-test-report-{_SHA}", "expired": False, "size_in_bytes": len(raw),
+            "expires_at": "2099-01-01T00:00:00Z",
+            "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            "workflow_run": {"id": 81, "repository_id": 10, "head_repository_id": 10, "head_sha": _SHA},
+            "archive_download_url": "https://example.invalid/untrusted-ci-url",
+        }
+        self.github.list_run_artifacts.return_value = [self.artifact]
+        self.github.download_artifact.return_value = raw
+
+    def assert_ci_blocked(self, message):
+        with self.assertRaisesRegex(ReviewAgentError, message):
+            self.run_review()
+        self.codex.assert_not_called()
+        self.app.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
 
     def run_review(self, *, dry_run=False, pr_number=23, issue_number=7):
         return review_pull_request(
@@ -69,13 +127,29 @@ class ReviewAgentTests(unittest.TestCase):
         self.assertEqual(review.verdict, "APPROVED")
         self.github.get_issue.assert_called_once_with(7)
         self.github.get_pull_request_files.assert_called_once_with(23)
-        self.assertEqual(self.github.get_pull_request.call_count, 3)
+        self.assertEqual(self.github.get_pull_request.call_count, 4)
+        self.assertEqual(self.github.list_workflow_jobs.call_count, 2)
+        self.github.list_workflow_jobs.assert_called_with(81, 2)
+        self.assertEqual(self.github.download_artifact.call_count, 2)
+        self.github.download_artifact.assert_called_with(101)
+        self.publisher.list_run_artifacts.assert_not_called()
+        self.github.submit_review.assert_not_called()
+        for stage in ("ci", "ci_recheck"):
+            event = next(record for record in self.records() if record.get("step") == stage)
+            self.assertEqual(
+                tuple(event[key] for key in ("run_id", "run_attempt", "pr_head_sha", "tested_sha")),
+                (81, 2, _SHA, _MERGE_SHA),
+            )
+        prompt = self.codex.call_args.args[0]
+        self.assertIn("Verified CI summary", prompt)
+        self.assertIn(_MERGE_SHA, prompt)
+        self.assertNotIn("untrusted-ci", prompt)
         self.publisher.submit_review.assert_called_once_with(23, "APPROVE", review.body(), _SHA)
         self.app.assert_called_once_with()
         self.publisher_factory.assert_called_once_with(token_provider=self.app.return_value.get_token)
         self.github.submit_review.assert_not_called()
         self.assertEqual([entry["step"] for entry in self.records() if "step" in entry], [
-            "fetch", "diff", "prompt", "codex", "output", "verify", "publish", "complete",
+            "fetch", "diff", "ci", "prompt", "codex", "output", "verify", "ci_recheck", "publish", "complete",
         ])
         self.assertEqual(self.records()[-1]["pr_number"], 23)
         self.assertEqual(self.records()[-1]["issue_number"], 7)
@@ -206,13 +280,154 @@ class ReviewAgentTests(unittest.TestCase):
         self.assertNotIn("raw secret", self.audit.path.read_text(encoding="utf-8"))
 
     def test_changed_head_after_diff_or_codex_never_publishes(self):
-        changed = replace(_PR, head_sha="b" * 40)
+        changed = replace(_PR, head_sha="c" * 40)
         for snapshots, stage in (([_PR, changed], "diff"), ([_PR, _PR, changed], "verify")):
             with self.subTest(stage=stage), self.assertRaisesRegex(ReviewAgentError, f"during {stage}"):
                 self.github.get_pull_request.side_effect = snapshots
                 self.run_review()
         self.codex.assert_called_once()
         self.publisher.submit_review.assert_not_called()
+
+    def test_failed_or_pending_latest_run_blocks_an_older_success(self):
+        for status, conclusion, message, audited in (
+            ("queued", None, "still running. Retry", "pending"),
+            ("in_progress", None, "still running. Retry", "pending"),
+            ("completed", "failure", "did not complete successfully", "failed"),
+            ("completed", "cancelled", "did not complete successfully", "failed"),
+        ):
+            with self.subTest(status=status, conclusion=conclusion):
+                latest = dict(self.ci_run, id=82, run_number=20, status=status, conclusion=conclusion)
+                self.github.list_workflow_runs.return_value = [self.ci_run, latest]
+                self.github.get_workflow_run.return_value = latest
+                self.assert_ci_blocked(message)
+                self.github.get_workflow_run.assert_called_with(82)
+                audit = self.records()[-1]
+                self.assertEqual((audit["run_id"], audit["status"]), (82, audited))
+        self.github.list_workflow_jobs.assert_not_called()
+
+    def test_unrelated_runs_are_not_accepted(self):
+        for changes in (
+            {"event": "workflow_dispatch"}, {"workflow_id": 45}, {"path": ".github/workflows/other.yml"},
+            {"repository": {"id": 30, "full_name": self.github.repository}},
+            {"head_sha": "c" * 40}, {"pull_requests": [{"number": 24}]},
+        ):
+            with self.subTest(changes=changes):
+                self.github.list_workflow_runs.return_value = [dict(self.ci_run, **changes)]
+                self.assert_ci_blocked("No trusted pull request CI run")
+        self.github.get_workflow_run.assert_not_called()
+
+    def test_unassociated_latest_run_cannot_fall_back_to_a_success(self):
+        run = dict(self.ci_run, id=82, run_number=20, pull_requests=[])
+        self.github.list_workflow_runs.return_value = [self.ci_run, run]
+        self.github.get_workflow_run.return_value = run
+        self.assert_ci_blocked("did not uniquely associate")
+
+    def test_ci_gate_must_pass_for_selected_attempt(self):
+        for jobs, message in (
+            ([], "missing a unique CI Gate job"),
+            ([dict(self.job, conclusion="failure")], "CI Gate did not complete successfully"),
+            ([dict(self.job, run_attempt=1)], "job metadata does not match"),
+        ):
+            with self.subTest(jobs=jobs):
+                self.github.list_workflow_jobs.return_value = jobs
+                self.assert_ci_blocked(message)
+        self.github.download_artifact.assert_not_called()
+
+    def test_missing_expired_or_ambiguous_artifact_blocks_review(self):
+        for artifacts, message in (
+            ([], "missing a unique evidence artifact"),
+            ([self.artifact, self.artifact], "missing a unique evidence artifact"),
+            ([dict(self.artifact, expired=True)], "artifact has expired"),
+            ([dict(self.artifact, expires_at="2000-01-01T00:00:00Z")], "artifact has expired"),
+        ):
+            with self.subTest(message=message):
+                self.github.list_run_artifacts.return_value = artifacts
+                self.assert_ci_blocked(message)
+        self.github.download_artifact.assert_not_called()
+
+    def test_report_requires_consistent_schema_run_and_commits(self):
+        for values in (
+            {"schema_version": True}, {"event": "workflow_dispatch"}, {"run_id": 82},
+            {"run_attempt": 1}, {"pr_head_sha": "c" * 40}, {"tested_sha": _SHA},
+            {"tested_sha": "d" * 40}, {"untrusted": "raw CI text"},
+        ):
+            with self.subTest(values=values):
+                self.set_report(dict(self.report, **values))
+                self.assert_ci_blocked("schema, run attempt, or commit identities do not match")
+
+    def test_required_suite_feature_and_secret_results(self):
+        for values, message in (
+            ({"suites": {"static": "success"}}, "mandatory suites"),
+            ({"feature_tests": {"outcome": "success", "result": "empty"}}, "required feature tests"),
+            ({"feature_tests": {"outcome": "skipped", "result": "empty"}}, "required feature tests"),
+            ({"secret_scan": {"outcome": "failure", "worktree": "detected", "history": "clean"}}, "clean worktree"),
+        ):
+            with self.subTest(values=values):
+                self.set_report(dict(self.report, **values))
+                self.assert_ci_blocked(message)
+
+    def test_empty_feature_result_is_valid_for_a_test_only_change(self):
+        self.github.get_pull_request_files.return_value = [_FEATURE_FILE]
+        self.set_report(dict(self.report, feature_tests={"outcome": "success", "result": "empty"}))
+        self.assertEqual(self.run_review(dry_run=True).verdict, "APPROVED")
+
+    def test_malformed_or_oversized_archive_blocks_review(self):
+        for payload, name in (
+            ("{\"a\": 1, \"a\": 2}", "ci-test-report.json"),
+            ("unparseable", "ci-test-report.json"),
+            (" " * 16385, "ci-test-report.json"),
+            (self.report, "../ci-test-report.json"),
+        ):
+            with self.subTest(name=name, size=len(payload)):
+                self.set_report(payload, filename=name)
+                self.assert_ci_blocked("malformed or oversized")
+        self.set_archive(b"invalid archive")
+        self.assert_ci_blocked("malformed or oversized")
+        self.artifact["size_in_bytes"] = 256 * 1024 + 1
+        self.assert_ci_blocked("empty or oversized")
+
+    def test_archive_digest_and_run_link_are_verified(self):
+        self.artifact["digest"] = "sha256:" + "f" * 64
+        self.assert_ci_blocked("do not match GitHub's integrity")
+        self.set_report(self.report)
+        self.artifact["workflow_run"]["id"] = 82
+        self.assert_ci_blocked("artifact metadata does not match")
+
+    def test_pending_rerun_during_review_blocks_publication(self):
+        latest = dict(self.ci_run, run_attempt=3, status="in_progress", conclusion=None)
+        self.github.list_workflow_runs.side_effect = [[self.ci_run], [], [latest], []]
+        self.github.get_workflow_run.side_effect = [self.ci_run, latest]
+        with self.assertRaisesRegex(ReviewAgentError, "during ci_recheck.*still running"):
+            self.run_review()
+        self.codex.assert_called_once()
+        self.app.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
+        self.assertEqual(self.records()[-1]["run_attempt"], 3)
+
+    def test_successful_rerun_during_review_requires_a_fresh_review(self):
+        def rerun(*args, **kwargs):
+            self.ci_run["run_attempt"] = 3
+            self.set_report(dict(self.report, run_attempt=3))
+            return _result(json.dumps(_APPROVED))
+
+        self.codex.side_effect = rerun
+        with self.assertRaisesRegex(ReviewAgentError, "during ci_recheck.*evidence changed"):
+            self.run_review()
+        self.app.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
+        self.assertEqual(self.records()[-1]["run_attempt"], 3)
+
+    def test_changed_head_after_final_ci_recheck_blocks_publication(self):
+        self.github.get_pull_request.side_effect = [_PR, _PR, _PR, replace(_PR, head_sha="c" * 40)]
+        with self.assertRaisesRegex(ReviewAgentError, "during ci_recheck"):
+            self.run_review()
+        self.codex.assert_called_once()
+        self.publisher.submit_review.assert_not_called()
+
+    def test_ci_permission_failure_does_not_leak_response_text(self):
+        self.github.get_workflow.side_effect = GitHubError("untrusted raw response", 403)
+        self.assert_ci_blocked("HTTP 403.*Actions read")
+        self.assertNotIn("untrusted raw response", self.audit.path.read_text(encoding="utf-8"))
 
     def test_dry_run_audits_without_publishing_in_an_independent_workspace(self):
         def inspect(prompt, *, cwd, sandbox):

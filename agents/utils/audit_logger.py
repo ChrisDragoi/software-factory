@@ -55,10 +55,12 @@ class CodingStep(str, Enum):
 class ReviewStep(str, Enum):
     FETCH = "fetch"
     DIFF = "diff"
+    CI = "ci"
     PROMPT = "prompt"
     CODEX = "codex"
     OUTPUT = "output"
     VERIFY = "verify"
+    CI_RECHECK = "ci_recheck"
     PUBLISH = "publish"
     COMPLETE = "complete"
 
@@ -110,15 +112,31 @@ class AuditLogger:
         })
 
     def record_review_step(
-        self, issue_number: int, pr_number: int, step: ReviewStep, outcome: str, *, dry_run: bool
+        self, issue_number: int, pr_number: int, step: ReviewStep, outcome: str, *,
+        dry_run: bool, ci: dict | None = None,
     ) -> None:
         """Record allowlisted review stages without review content."""
         if any(type(number) is not int or not 0 < number <= 2**63 - 1 for number in (issue_number, pr_number)):
             raise ValueError("Expected positive GitHub issue and pull request numbers")
+        ci_step = step in (ReviewStep.CI, ReviewStep.CI_RECHECK)
         if not isinstance(step, ReviewStep) or type(dry_run) is not bool or outcome not in (
-            "succeeded", "failed", "validated"
+            ("succeeded", "failed", "pending") if ci_step else ("succeeded", "failed", "validated")
         ):
             raise ValueError("Unsupported review audit event")
+        metadata = {}
+        if ci is not None:
+            if not ci_step or type(ci) is not dict:
+                raise ValueError("Unexpected CI audit metadata")
+            for key, value in ci.items():
+                if key in ("workflow_id", "run_id", "run_attempt"):
+                    valid = type(value) is int and 0 < value <= 2**63 - 1
+                else:
+                    valid = key in ("pr_head_sha", "expected_tested_sha", "tested_sha") and (
+                        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+                    )
+                if not valid:
+                    raise ValueError("Unexpected CI audit metadata")
+                metadata[key] = value
         self._append({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "agent": AgentIdentity.REVIEW.value,
@@ -128,6 +146,7 @@ class AuditLogger:
             "step": step.value,
             "status": outcome,
             "dry_run": dry_run,
+            **metadata,
         })
 
     def record_execution(

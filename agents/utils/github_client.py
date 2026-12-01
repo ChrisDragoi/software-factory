@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 _API = "https://api.github.com"
@@ -15,6 +16,8 @@ _REPOSITORY = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9_.-]{1,10
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
 _VERDICTS = {"APPROVE", "REQUEST_CHANGES", "COMMENT"}
 _NEXT_LINK = re.compile(r'<[^>]*>\s*;\s*rel="next"')
+_MAX_ACTIONS_JSON = 4 * 1024 * 1024
+MAX_ARTIFACT_BYTES = 256 * 1024
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,9 @@ class PullRequest:
     head_branch: str
     base_branch: str
     head_sha: str
+    merge_commit_sha: str | None = None
+    base_repository_id: int | None = None
+    head_repository_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +107,11 @@ def _field(record, key, expected_type, *, optional=False):
     raise GitHubResponseError("Unexpected GitHub response structure")
 
 
+def _repository_id(side: dict) -> int | None:
+    repo = _field(side, "repo", dict, optional=True)
+    return _field(repo, "id", int) if repo is not None else None
+
+
 def _pull_request(data) -> PullRequest:
     head = _field(data, "head", dict)
     base = _field(data, "base", dict)
@@ -112,6 +123,9 @@ def _pull_request(data) -> PullRequest:
         _field(head, "ref", str),
         _field(base, "ref", str),
         _field(head, "sha", str),
+        _field(data, "merge_commit_sha", str, optional=True),
+        _repository_id(base),
+        _repository_id(head),
     )
 
 
@@ -153,19 +167,19 @@ class GitHubClient:
     """Return untrusted GitHub content as data. Writes require a configured token."""
 
     def __init__(self, *, timeout: float = 15.0, token_provider: Callable[[], str] | None = None) -> None:
-        repository = _configured_repository()
+        self.repository = _configured_repository()
         if type(timeout) not in (int, float) or not 0 < timeout or not math.isfinite(timeout):
             raise ValueError("GitHub timeout must be positive and finite")
         token = os.environ.get("GITHUB_TOKEN", "").strip() if token_provider is None else ""
         if token and not re.fullmatch(r"[!-~]+", token):
             raise GitHubAuthenticationError("Invalid GITHUB_TOKEN format")
-        self._base_url = f"{_API}/repos/{repository}"
+        self._base_url = f"{_API}/repos/{self.repository}"
         self._token = token
         self._token_provider = token_provider
         self._timeout = timeout
         self._opener = build_opener(_NoRedirects())
 
-    def _request(self, path: str, payload: dict | None = None) -> tuple[object, bool]:
+    def _headers(self) -> dict[str, str]:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
@@ -178,8 +192,12 @@ class GitHubClient:
                 raise GitHubAuthenticationError("The GitHub token provider returned an invalid token")
         if token:
             headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    def _request(self, path: str, payload: dict | None = None, *, max_bytes: int | None = None) -> tuple[object, bool]:
+        headers = self._headers()
         if payload is not None:
-            if not token:
+            if "Authorization" not in headers:
                 raise GitHubAuthenticationError("GITHUB_TOKEN is required for GitHub writes")
             headers["Content-Type"] = "application/json"
         request = Request(
@@ -190,7 +208,10 @@ class GitHubClient:
 
         try:
             with self._opener.open(request, timeout=self._timeout) as response:
-                data = json.loads(response.read())
+                raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
+                if max_bytes is not None and len(raw) > max_bytes:
+                    raise GitHubResponseError("GitHub Actions metadata exceeds the size limit")
+                data = json.loads(raw)
                 next_page = bool(_NEXT_LINK.search(response.headers.get("Link", "")))
                 return data, next_page
         except HTTPError as error:
@@ -251,6 +272,101 @@ class GitHubClient:
             if not next_page:
                 return files
         return files
+
+    def get_workflow(self, filename: str) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", filename):
+            raise ValueError("Invalid workflow filename")
+        return self._actions_object(f"/actions/workflows/{filename}")
+
+    def get_workflow_run(self, run_id: int) -> dict:
+        _positive_number(run_id)
+        return self._actions_object(f"/actions/runs/{run_id}")
+
+    def list_workflow_runs(self, workflow_id: int, head_sha: str) -> list:
+        _positive_number(workflow_id)
+        if not isinstance(head_sha, str) or not _SHA.fullmatch(head_sha):
+            raise ValueError("Expected a full GitHub commit SHA")
+        return self._actions_list(
+            f"/actions/workflows/{workflow_id}/runs", "workflow_runs",
+            {"event": "pull_request", "head_sha": head_sha},
+        )
+
+    def list_workflow_jobs(self, run_id: int, attempt: int) -> list:
+        _positive_number(run_id)
+        _positive_number(attempt)
+        return self._actions_list(f"/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs", {})
+
+    def list_run_artifacts(self, run_id: int, name: str) -> list:
+        _positive_number(run_id)
+        return self._actions_list(f"/actions/runs/{run_id}/artifacts", "artifacts", {"name": name})
+
+    def _actions_object(self, path: str) -> dict:
+        data, _ = self._request(path, max_bytes=_MAX_ACTIONS_JSON)
+        if not isinstance(data, dict):
+            raise GitHubResponseError("Invalid GitHub Actions metadata")
+        return data
+
+    def _actions_list(self, path: str, key: str, filters: dict) -> list:
+        items = []
+        for page in range(1, 11):
+            query = urlencode({**filters, "per_page": 100, "page": page})
+            data, next_page = self._request(f"{path}?{query}", max_bytes=_MAX_ACTIONS_JSON)
+            items.extend(_field(data, key, list))
+            total = _field(data, "total_count", int)
+            if not next_page:
+                if len(items) != total or total >= 1000:
+                    raise GitHubResponseError("Incomplete GitHub Actions metadata")
+                return items
+        raise GitHubResponseError("GitHub Actions listing exceeds the page limit")
+
+    def download_artifact(self, artifact_id: int) -> bytes:
+        _positive_number(artifact_id)
+        headers = self._headers()
+        if "Authorization" not in headers:
+            raise GitHubAuthenticationError("An Actions read token is required to download CI evidence")
+        request = Request(f"{self._base_url}/actions/artifacts/{artifact_id}/zip", headers=headers)
+        location = ""
+        failure = None
+        try:
+            with self._opener.open(request, timeout=self._timeout):
+                raise GitHubResponseError("GitHub did not redirect the artifact download")
+        except HTTPError as error:
+            with error:
+                if error.code == 302:
+                    location = (error.headers or {}).get("Location", "")
+                else:
+                    failure = _http_failure(error)
+        except (URLError, OSError, HTTPException):
+            failure = GitHubNetworkError("GitHub artifact request failed")
+        if failure is not None:
+            raise failure
+
+        # Use a new request and reject even credential-free secondary redirects.
+        try:
+            url = urlsplit(location)
+            host = url.hostname or ""
+            if (
+                len(location) > 8192 or any(ord(char) < 33 or ord(char) > 126 for char in location)
+                or url.scheme != "https" or url.netloc != host
+                or not (host.endswith((".blob.core.windows.net", ".actions.githubusercontent.com"))
+                        or host in {"github-cloud.githubusercontent.com", "objects.githubusercontent.com"})
+                or url.fragment or not url.path.startswith("/")
+            ):
+                raise ValueError("Unexpected artifact storage URL")
+            request = Request(location, headers={"User-Agent": "software-factory"})
+            with self._opener.open(request, timeout=self._timeout) as response:
+                raw = response.read(MAX_ARTIFACT_BYTES + 1)
+                if len(raw) > MAX_ARTIFACT_BYTES:
+                    raise GitHubResponseError("CI artifact exceeds the download size limit")
+                return raw
+        except HTTPError as error:
+            with error:
+                failure = GitHubError("CI artifact is unavailable from GitHub storage", error.code)
+        except (URLError, OSError, HTTPException):
+            failure = GitHubNetworkError("CI artifact download failed")
+        except ValueError:
+            failure = GitHubResponseError("Invalid GitHub artifact storage redirect")
+        raise failure
 
     def create_pull_request(self, title: str, body: str, head: str, base: str) -> PullRequest:
         data, _ = self._request("/pulls", {"title": title, "body": body, "head": head, "base": base})

@@ -17,6 +17,7 @@ from agents.utils.github_client import (
     GitHubRateLimitError,
     GitHubResponseError,
     Issue,
+    MAX_ARTIFACT_BYTES,
     PullRequest,
     PullRequestFile,
     PullRequestReview,
@@ -96,6 +97,83 @@ class GitHubClientTests(unittest.TestCase):
             [call.args[1].full_url for call in self.open.call_args_list],
             [f"{_API}/pulls/8/files?per_page=100&page={page}" for page in (1, 2)],
         )
+
+    def test_actions_queries_use_scoped_endpoints_and_current_attempt(self):
+        client = self._authenticated_client()
+        self.open.side_effect = [
+            _response({"id": 31}),
+            _response({"total_count": 1, "workflow_runs": [{"id": 81}]}),
+            _response({"id": 81, "run_attempt": 2}),
+            _response({"total_count": 1, "jobs": [{"id": 91}]}),
+            _response({"total_count": 1, "artifacts": [{"id": 101}]}),
+        ]
+        self.assertEqual(client.get_workflow("ci.yml")["id"], 31)
+        self.assertEqual(client.list_workflow_runs(31, _SHA), [{"id": 81}])
+        self.assertEqual(client.get_workflow_run(81)["run_attempt"], 2)
+        self.assertEqual(client.list_workflow_jobs(81, 2), [{"id": 91}])
+        self.assertEqual(client.list_run_artifacts(81, f"ci-test-report-{_SHA}"), [{"id": 101}])
+        self.assertEqual([call.args[1].full_url.removeprefix(_API) for call in self.open.call_args_list], [
+            "/actions/workflows/ci.yml",
+            f"/actions/workflows/31/runs?event=pull_request&head_sha={_SHA}&per_page=100&page=1",
+            "/actions/runs/81",
+            "/actions/runs/81/attempts/2/jobs?per_page=100&page=1",
+            f"/actions/runs/81/artifacts?name=ci-test-report-{_SHA}&per_page=100&page=1",
+        ])
+        self.assertTrue(all(call.args[1].get_header("Authorization") == f"Bearer {_TOKEN}"
+                            for call in self.open.call_args_list))
+
+    def test_actions_rejects_an_incomplete_listing(self):
+        self.open.return_value = _response({"total_count": 2, "jobs": [{"id": 91}]})
+        with self.assertRaises(GitHubResponseError):
+            self.client.list_workflow_jobs(81, 2)
+
+    def artifact_redirect(self, destination):
+        headers = Message()
+        headers["Location"] = destination
+        return HTTPError(_API + "/actions/artifacts/101/zip", 302, "Found", headers, io.BytesIO())
+
+    def test_artifact_download_sends_credentials_only_to_github_api(self):
+        destination = "https://results.blob.core.windows.net/container/file.zip?signature=synthetic"
+        self.open.side_effect = [self.artifact_redirect(destination), io.BytesIO(b"archive")]
+        self.assertEqual(self._authenticated_client().download_artifact(101), b"archive")
+        api, storage = [call.args[1] for call in self.open.call_args_list]
+        self.assertEqual(api.full_url, f"{_API}/actions/artifacts/101/zip")
+        self.assertEqual(api.get_header("Authorization"), f"Bearer {_TOKEN}")
+        self.assertEqual(storage.full_url, destination)
+        self.assertEqual(storage.header_items(), [("User-agent", "software-factory")])
+
+    def test_artifact_rejects_untrusted_and_secondary_redirects(self):
+        for url in (
+            "https://example.invalid/download",
+            "http://results.blob.core.windows.net/a",
+            "https://user@results.blob.core.windows.net/a",
+            "https://results.blob.core.windows.net.evil.example/a",
+        ):
+            with self.subTest(url=url):
+                self.open.reset_mock()
+                self.open.side_effect = self.artifact_redirect(url)
+                with self.assertRaises(GitHubResponseError):
+                    self._authenticated_client().download_artifact(101)
+                self.open.assert_called_once()
+        self.open.reset_mock()
+        self.open.side_effect = [
+            self.artifact_redirect("https://results.blob.core.windows.net/a"),
+            self.artifact_redirect("https://example.invalid/secondary"),
+        ]
+        with self.assertRaises(GitHubError):
+            self._authenticated_client().download_artifact(101)
+        self.assertEqual(self.open.call_count, 2)
+
+    def test_artifact_download_is_bounded_and_requires_authentication(self):
+        with self.assertRaises(GitHubAuthenticationError):
+            self.client.download_artifact(101)
+        self.open.assert_not_called()
+        self.open.side_effect = [
+            self.artifact_redirect("https://results.blob.core.windows.net/a"),
+            io.BytesIO(b"x" * (MAX_ARTIFACT_BYTES + 2)),
+        ]
+        with self.assertRaises(GitHubResponseError):
+            self._authenticated_client().download_artifact(101)
 
     def test_create_pull_request(self):
         self.open.return_value = _response(_PR)

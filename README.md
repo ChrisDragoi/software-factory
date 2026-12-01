@@ -141,6 +141,41 @@ attempt ID, issue and PR numbers, review ID, previous SHA, and resulting
 commit SHA when a commit was created. A failed push can therefore have a
 resulting SHA for a commit that existed only in the temporary checkout.
 
+
+### Recover a PR after CI fails
+
+If the latest CI Gate for the current PR head failed, use the same issue
+and PR with CI recovery enabled. Start from a clean local `main` and use
+the revision setup above. Add **Actions: Read** to the Coding Agent token
+so it can read the CI evidence and failed test step logs.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m agents.coding_agent 8 --revise-pr 9 --fix-ci --dry-run
+.\.venv\Scripts\python.exe -B -m agents.coding_agent 8 --revise-pr 9 --fix-ci
+```
+
+The agent verifies the current PR head, synthetic merge SHA, failed run
+attempt and its evidence. It reads only failed website test steps and gives
+Codex bounded, redacted diagnostic lines. Earlier actionable feedback from
+the configured Review App is context when its commit is an ancestor of the
+current head. A current changes-requested review is unnecessary in this
+mode.
+
+Recovery can fix product behavior while keeping existing tests. For an
+incorrect generated test expectation, it can correct a literal at an
+assertion identified in the failed feature-test traceback. Removing tests,
+changing test actions, or editing protected files blocks recovery. Setup,
+security and infrastructure failures require human intervention. If CI
+is still running or the head or attempt changes, check the latest CI
+results before trying again.
+
+A successful recovery adds one guarded fast-forward commit to the same PR.
+Wait for the new CI Gate and run the independent reviewer manually after
+it passes. The revision audit records the run ID and attempt with the
+original and resulting commit SHAs.
+
+[GitHub Actions step logs API](https://docs.github.com/en/rest/actions/workflow-jobs#download-step-logs-for-a-workflow-run-job).
+
 ## Milestone 1 CI
 
 From the repository root in PowerShell with CPython 3.13:

@@ -1,11 +1,14 @@
 """Test the issue workflow with mocked Git, GitHub and Codex."""
 
 import base64
+import hashlib
+import io
 import json
 import os
 import stat
 import subprocess
 import unittest
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -28,9 +31,9 @@ _FEATURE = {
                "    def test_updated_page(self):\n"
                "        self.assertIn('updated', Path('website/index.html').read_text())\n",
 }
-def _proposal(changes):
+def _proposal(changes, **fields):
     return CodexResult(0, 0.1, (
-        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"changes": changes})}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps({"changes": changes, **fields})}},
         {"type": "turn.completed"},
     ), "", "", ())
 
@@ -394,6 +397,8 @@ class RevisionTests(unittest.TestCase):
             PullRequestFile("website/index.html", "modified", 1, 1, 2, "@@ -1 +1 @@\n-old\n+new", None),
         ]
         self.audit = AuditLogger(self.root / "audit")
+        self.feature_content = None
+        self.expected_paths = ["website/index.html", _FEATURE["path"]]
 
     def fake_git(self, root, hooks, *args, pre_push=None):
         command = args[0]
@@ -405,12 +410,16 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(args, ("checkout", "--detach", self.pr_sha))
             (root / "website").mkdir()
             (root / "website/index.html").write_bytes(b"existing pull request content")
+            if self.feature_content is not None:
+                feature = root / _FEATURE["path"]
+                feature.parent.mkdir(parents=True)
+                feature.write_text(self.feature_content, encoding="utf-8")
         if command == "config" and args[1] == "--get":
             return {"user.name": "Fixture", "user.email": "fixture@example.invalid"}[args[2]] + "\n"
         if command == "diff":
             self.assertEqual((root / "website/index.html").read_bytes(), b"revised")
             self.assertTrue((root / _FEATURE["path"]).is_file())
-            return f"website/index.html\0{_FEATURE['path']}\0"
+            return "\0".join(self.expected_paths) + "\0"
         if command == "rev-list":
             return f"{self.new_sha} {self.pr_sha}\n"
         if command == "push":
@@ -432,8 +441,10 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(sandbox, "read-only")
         return _proposal([{"path": "website/index.html", "content": "revised"}, _FEATURE])
 
-    def revise(self, *, dry_run=False):
-        return process_issue(7, revise_pr=12, dry_run=dry_run, root=self.root, github=self.github, audit=self.audit)
+    def revise(self, *, dry_run=False, fix_ci=False):
+        return process_issue(
+            7, revise_pr=12, dry_run=dry_run, fix_ci=fix_ci, root=self.root, github=self.github, audit=self.audit,
+        )
 
     def commands(self):
         return [call.args[2:] for call in self.git.call_args_list]
@@ -577,6 +588,195 @@ class RevisionTests(unittest.TestCase):
         self.assertEqual(sum(call[0] == "push" for call in self.commands()), 1)
         self.github.create_pull_request.assert_not_called()
         self.assertEqual(self.final_audit()["status"], "failed")
+
+
+    def configure_failed_ci(self):
+        merge_sha = "e" * 40
+        self.pr = replace(self.pr, merge_commit_sha=merge_sha)
+        self.github.get_pull_request.return_value = self.pr
+        self.github.repository = "owner/repo"
+        path = ".github/workflows/ci.yml"
+        self.github.get_workflow.return_value = {"id": 31, "path": path, "state": "active"}
+        self.ci_run = {
+            "id": 81, "run_number": 19, "run_attempt": 2, "workflow_id": 31, "event": "pull_request",
+            "path": path, "head_sha": self.pr_sha, "status": "completed", "conclusion": "failure",
+            "repository": {"id": 10, "full_name": "owner/repo"}, "head_repository": {"id": 10},
+            "pull_requests": [{
+                "number": 12, "head": {"sha": self.pr_sha, "ref": _BRANCH, "repo": {"id": 10}},
+                "base": {"ref": "main", "repo": {"id": 10}},
+            }],
+        }
+        self.github.list_workflow_runs.return_value = [self.ci_run]
+        self.github.get_workflow_run.return_value = self.ci_run
+        self.job = {
+            "id": 91, "name": "CI Gate", "run_id": 81, "head_sha": self.pr_sha,
+            "status": "completed", "conclusion": "failure",
+            "steps": [
+                {"name": name, "number": index, "status": "completed", "conclusion": conclusion}
+                for index, (name, conclusion) in enumerate((
+                    ("Run infrastructure unit tests", "success"),
+                    ("Run static website tests", "success"),
+                    ("Run Chromium tests", "success"),
+                    ("Run isolated feature tests", "failure"),
+                    ("Write test report", "failure"),
+                    ("Publish test report", "success"),
+                ), 1)
+            ],
+        }
+        self.github.list_workflow_jobs.return_value = [self.job]
+        self.ci_report = {
+            "schema_version": 1, "event": "pull_request", "run_id": 81, "run_attempt": 2,
+            "pr_head_sha": self.pr_sha, "tested_sha": merge_sha,
+            "suites": {"infrastructure": "success", "static": "success", "browser": "success"},
+            "feature_tests": {"outcome": "failure", "result": "failure"},
+            "secret_scan": {"outcome": "success", "worktree": "clean", "history": "clean"},
+        }
+        self.set_failed_report(self.ci_report)
+        self.github.download_step_log.return_value = (
+            f'FAIL: test_display\n  File "/repo/{_FEATURE["path"]}", line 5, in test_display\n'
+            'AssertionError: expected 8, got 4 synthetic-token https://example.invalid/signed-segment\n'
+            'unrelated env: should-not-reach-codex\n'
+        ).encode()
+        self.feature_content = (
+            "import unittest\n\nclass Feature(unittest.TestCase):\n"
+            "    def test_display(self):\n        self.assertEqual(self.display(), 8)\n"
+        )
+
+    def set_failed_report(self, report):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("ci-test-report.json", json.dumps(report))
+        raw = stream.getvalue()
+        self.github.list_run_artifacts.return_value = [{
+            "id": 101, "name": f"ci-test-report-{self.pr_sha}", "expired": False, "size_in_bytes": len(raw),
+            "expires_at": "2099-01-01T00:00:00Z", "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        }]
+        self.github.download_artifact.return_value = raw
+
+    def test_ci_recovery_pushes_product_only_fix_with_relevant_previous_review(self):
+        self.configure_failed_ci()
+        stale = replace(self.review, commit_sha=_SHA)
+        self.github.list_pull_request_reviews.return_value = [stale]
+        self.expected_paths = ["website/index.html"]
+
+        def generate(prompt, **kwargs):
+            self.assertIn("Missing state announcement", prompt)
+            self.assertIn("expected 8, got 4", prompt)
+            self.assertIn("Investigate the failed CI assertions", prompt)
+            self.assertNotIn("synthetic-token", prompt)
+            self.assertNotIn("signed-segment", prompt)
+            self.assertNotIn("should-not-reach-codex", prompt)
+            return _proposal([{"path": "website/index.html", "content": "revised"}])
+
+        self.codex.side_effect = generate
+        self.assertEqual(self.revise(fix_ci=True).head_sha, self.new_sha)
+        self.github.download_step_log.assert_called_once_with(91, 4)
+        self.assertIn(("merge-base", "--is-ancestor", _SHA, self.pr_sha), self.commands())
+        self.github.create_pull_request.assert_not_called()
+        audit = self.final_audit()
+        self.assertEqual(
+            [audit[key] for key in ("run_id", "run_attempt", "pr_number", "issue_number",
+                                    "previous_commit_sha", "resulting_commit_sha", "status")],
+            [81, 2, 12, 7, self.pr_sha, self.new_sha, "succeeded"],
+        )
+        self.assertNotIn("expected 8", self.audit.path.read_text(encoding="utf-8"))
+
+    def test_ci_dry_run_can_correct_logged_literal_without_prior_review(self):
+        self.configure_failed_ci()
+        self.github.list_pull_request_reviews.return_value = []
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([
+            {"path": _FEATURE["path"], "content": self.feature_content.replace("display(), 8", "display(), 4")},
+        ])
+        self.assertIsNone(self.revise(fix_ci=True, dry_run=True))
+        self.assert_no_publication()
+        self.assertEqual(self.final_audit()["status"], "validated")
+
+    def test_ci_recovery_rejects_stale_untrusted_or_unfinished_runs(self):
+        self.configure_failed_ci()
+        for change, message in (
+            ({"head_sha": _SHA}, "No trusted"),
+            ({"workflow_id": 32}, "No trusted"),
+            ({"path": ".github/workflows/untrusted.yml"}, "No trusted"),
+            ({"event": "workflow_dispatch"}, "No trusted"),
+            ({"status": "queued", "conclusion": None}, "has not completed"),
+            ({"conclusion": "cancelled"}, "does not have a failed conclusion"),
+            ({"conclusion": "success"}, "does not have a failed conclusion"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(CodingAgentError, message):
+                other = dict(self.ci_run, **change)
+                self.github.list_workflow_runs.return_value = [other]
+                self.github.get_workflow_run.return_value = other
+                self.revise(fix_ci=True)
+        self.github.download_step_log.assert_not_called()
+        self.codex.assert_not_called()
+        self.assert_no_publication()
+
+    def test_ci_recovery_rejects_wrong_gate_or_tested_sha(self):
+        self.configure_failed_ci()
+        self.github.list_workflow_jobs.return_value = [dict(self.job, conclusion="success")]
+        with self.assertRaisesRegex(CodingAgentError, "CI Gate did not complete with a failed conclusion"):
+            self.revise(fix_ci=True)
+        self.github.list_workflow_jobs.return_value = [self.job]
+        self.set_failed_report(dict(self.ci_report, tested_sha=_SHA))
+        with self.assertRaisesRegex(CodingAgentError, "commit identities do not match"):
+            self.revise(fix_ci=True)
+        self.github.download_step_log.assert_not_called()
+        self.codex.assert_not_called()
+
+    def test_ci_recovery_stops_for_infrastructure_and_protected_changes(self):
+        self.configure_failed_ci()
+        step = self.job["steps"][0]
+        step["conclusion"] = "failure"
+        with self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
+            self.revise(fix_ci=True)
+        self.github.download_step_log.assert_not_called()
+        step["conclusion"] = "success"
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([{"path": "tests/website/test_browser.py", "content": "protected"}])
+        with self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
+            self.revise(fix_ci=True)
+        self.codex.return_value = _proposal([], blocked="human_infrastructure_required")
+        with self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
+            self.revise(fix_ci=True)
+        self.assert_no_publication()
+
+    def test_ci_recovery_rejects_removing_disabling_or_replacing_assertions(self):
+        self.configure_failed_ci()
+        for change in (
+            {"delete": True},
+            {"content": self.feature_content.replace("self.assertEqual(self.display(), 8)", "pass")},
+            {"content": self.feature_content.replace("self.display()", "8")},
+            {"content": self.feature_content.replace("    def test", "    @unittest.skip('skip')\n    def test")},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
+                self.codex.side_effect = None
+                self.codex.return_value = _proposal([{"path": _FEATURE["path"], **change}])
+                self.revise(fix_ci=True)
+        self.assert_no_publication()
+
+    def test_ci_recovery_rechecks_branch_and_latest_run_before_push(self):
+        self.configure_failed_ci()
+        self.expected_paths = ["website/index.html"]
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([{"path": "website/index.html", "content": "revised"}])
+        self.github.get_pull_request.side_effect = [self.pr, replace(self.pr, head_sha="d" * 40)]
+        with self.assertRaisesRegex(CodingAgentError, "head changed while revising"):
+            self.revise(fix_ci=True)
+        self.github.get_pull_request.side_effect = None
+        later = dict(self.ci_run, id=82, run_number=20, status="queued", conclusion=None)
+        self.github.list_workflow_runs.side_effect = [[self.ci_run], [], [self.ci_run, later], []]
+        self.github.get_workflow_run.side_effect = [self.ci_run, later]
+        with self.assertRaisesRegex(CodingAgentError, "has not completed"):
+            self.revise(fix_ci=True)
+        self.assert_no_publication()
+        self.assertEqual(self.final_audit()["status"], "failed")
+
+    def test_fix_ci_requires_revision_target(self):
+        with self.assertRaisesRegex(CodingAgentError, "--fix-ci requires --revise-pr"):
+            process_issue(7, fix_ci=True, root=self.root, github=self.github, audit=self.audit)
+        self.git.assert_not_called()
+        self.codex.assert_not_called()
 
 
 class IsolationRegressionTests(unittest.TestCase):

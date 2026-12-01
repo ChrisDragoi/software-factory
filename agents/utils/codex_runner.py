@@ -139,7 +139,7 @@ def run_codex(
     *,
     cwd: Path | str | None = None,
     sandbox: SandboxMode = "read-only",
-    timeout_seconds: float = 120,
+    timeout_seconds: float = 300,
 ) -> CodexResult:
     """Send a prompt over UTF-8 stdin and return captured output and diagnostics."""
     if sandbox not in ("read-only", "workspace-write"):

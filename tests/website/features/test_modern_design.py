@@ -68,6 +68,33 @@ class TestModernDesign(unittest.TestCase):
                 self.assertAlmostEqual(key["x"], column["x"], delta=1)
                 self.assertAlmostEqual(key["width"], columns[0]["width"], delta=1)
 
+    def test_mobile_welcome_heading_fits_with_enlarged_text(self):
+        width = 320
+        with self.browser.new_context(viewport={"width": width, "height": 800}) as context:
+            page = context.new_page()
+            page.goto(f"{self.site}/index.html")
+            welcome = page.get_by_role("region", name="Welcome")
+            heading = welcome.get_by_role("heading", name="Welcome")
+            default_size = heading.evaluate("node => parseFloat(getComputedStyle(node).fontSize)")
+            page.add_style_tag(content="html { font-size: 200%; }")
+            enlarged_size = heading.evaluate("node => parseFloat(getComputedStyle(node).fontSize)")
+            self.assertGreaterEqual(enlarged_size, default_size * 2)
+
+            card, = self.assert_layout(page, [welcome], width)
+            expect(heading).to_be_visible()
+            text_boxes = heading.evaluate("""node => {
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                return Array.from(range.getClientRects(), rect => rect.toJSON());
+            }""")
+            self.assertTrue(text_boxes)
+            for box in text_boxes:
+                self.assertGreater(box["width"], 0)
+                self.assertGreaterEqual(box["left"], card["x"])
+                self.assertLessEqual(box["right"], card["x"] + card["width"])
+                self.assertGreaterEqual(box["top"], card["y"])
+                self.assertLessEqual(box["bottom"], card["y"] + card["height"])
+
     def test_responsive_navigation_and_calculator(self):
         for width in (320, 1280):
             with self.subTest(width=width), self.browser.new_context(

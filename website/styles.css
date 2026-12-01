@@ -169,6 +169,7 @@ main > .welcome {
 
 .welcome h2 {
   font-size: clamp(2.75rem, 8vw, 5.75rem);
+  overflow-wrap: anywhere;
 }
 
 p {
@@ -210,6 +211,10 @@ p {
 @media (max-width: 38rem) {
   main:has(.welcome) {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  main > .welcome {
+    padding-inline: min(1.5rem, 8vw);
   }
 }
 

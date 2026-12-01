@@ -79,6 +79,14 @@ class TestCalculator(unittest.TestCase):
         self.press("Add", "4", "5", "DEL (Delete last digit)", "Equals")
         expect(self.display).to_have_text("16")
 
+    def test_delete_removes_digit_before_trailing_decimal_point(self):
+        self.press("1", "2", "Decimal point")
+        expect(self.display).to_have_text("12.")
+        self.press("DEL (Delete last digit)")
+        expect(self.display).to_have_text("1")
+        self.press("Add", "3", "Equals")
+        expect(self.display).to_have_text("4")
+
     def test_delete_on_percentage_in_scientific_notation(self):
         self.press("0", "Decimal point", *"00001", "Percent")
         expect(self.display).to_have_text("1e-7")
@@ -104,7 +112,9 @@ class TestCalculator(unittest.TestCase):
     def test_sequential_calculations_use_result_before_display_rounding(self):
         self.press("1", "Divide", "3", "Equals")
         expect(self.display).to_have_text("0.333333333333333")
-        self.press("Multiply", "3", "Equals")
+        self.press("Multiply")
+        expect(self.display).to_have_text("0.333333333333333")
+        self.press("3", "Equals")
         expect(self.display).to_have_text("1")
 
     def test_sequential_calculations_and_clear_pending_operation(self):

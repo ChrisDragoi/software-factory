@@ -13,12 +13,13 @@ const operations = {
 let entry = "0";
 let entryValue = null;
 let stored = 0;
+let storedDisplay = "0";
 let pending = null;
 let replaceEntry = false;
 let error = "";
 
 function render() {
-  display.textContent = error || entry || String(stored);
+  display.textContent = error || (entry ?? storedDisplay);
   for (const button of operatorButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.operator === pending));
   }
@@ -28,6 +29,7 @@ function clear() {
   entry = "0";
   entryValue = null;
   stored = 0;
+  storedDisplay = "0";
   pending = null;
   replaceEntry = false;
   error = "";
@@ -95,7 +97,7 @@ function selectOperator(operator) {
   if (error) return;
   if (entry !== null) {
     stored = currentValue();
-    // Keep the displayed left operand stable while waiting for the right operand.
+    storedDisplay = entry;
     entryValue = null;
   }
   entry = null;
@@ -103,7 +105,8 @@ function selectOperator(operator) {
 }
 
 function deleteDigit() {
-  entry = editableDecimal(entry).slice(0, -1);
+  const decimal = editableDecimal(entry);
+  entry = decimal.slice(0, decimal.endsWith(".") ? -2 : -1);
   if (entry === "" || entry === "-") entry = "0";
   entryValue = null;
   replaceEntry = false;

@@ -1,0 +1,141 @@
+import functools
+import itertools
+import threading
+import unittest
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class TestModernDesign(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        website = Path(__file__).resolve().parents[3] / "website"
+        handler = functools.partial(SimpleHTTPRequestHandler, directory=str(website))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        cls.addClassCleanup(server.server_close)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        cls.addClassCleanup(worker.join)
+        cls.addClassCleanup(server.shutdown)
+        cls.site = f"http://127.0.0.1:{server.server_port}"
+        playwright = cls.enterClassContext(sync_playwright())
+        cls.browser = playwright.chromium.launch()
+        cls.addClassCleanup(cls.browser.close)
+
+    def assert_layout(self, page, elements, width):
+        self.assertEqual(page.locator("html").evaluate("node => node.scrollWidth"), width)
+        boxes = []
+        for element in elements:
+            expect(element).to_be_visible()
+            box = element.bounding_box()
+            self.assertIsNotNone(box)
+            self.assertGreaterEqual(box["x"], 0)
+            self.assertLessEqual(box["x"] + box["width"], width)
+            boxes.append(box)
+        for first, second in itertools.combinations(boxes, 2):
+            overlap_x = min(first["x"] + first["width"], second["x"] + second["width"]) - max(first["x"], second["x"])
+            overlap_y = min(first["y"] + first["height"], second["y"] + second["height"]) - max(first["y"], second["y"])
+            self.assertTrue(overlap_x <= 0 or overlap_y <= 0, (first, second))
+        return boxes
+
+    def test_responsive_navigation_and_calculator(self):
+        for width in (320, 1280):
+            with self.subTest(width=width), self.browser.new_context(
+                viewport={"width": width, "height": 800}, reduced_motion="reduce"
+            ) as context:
+                page = context.new_page()
+                page.goto(f"{self.site}/index.html")
+                nav = page.get_by_role("navigation", name="Main navigation")
+                self.assert_layout(page, nav.get_by_role("link").all(), width)
+                sections = page.locator("main > section").all()
+                self.assertEqual(len(sections), 3)
+                _, about, contact = self.assert_layout(page, sections, width)
+                if width == 320:
+                    self.assertGreater(contact["y"], about["y"])
+                    self.assertEqual(contact["x"], about["x"])
+                else:
+                    self.assertEqual(contact["y"], about["y"])
+                    self.assertGreater(contact["x"], about["x"])
+
+                page.keyboard.press("Tab")
+                home = nav.get_by_role("link", name="Home", exact=True)
+                expect(home).to_be_focused()
+                expect(home).to_have_css("outline-style", "solid")
+                expect(home).to_have_css("outline-width", "2px")
+                for name in ("About", "Contact", "Calculator"):
+                    page.keyboard.press("Tab")
+                    link = nav.get_by_role("link", name=name, exact=True)
+                    expect(link).to_be_focused()
+                page.keyboard.press("Enter")
+                expect(page).to_have_url(f"{self.site}/calculator.html")
+                expect(nav.get_by_role("link", name="Calculator")).to_have_attribute("aria-current", "page")
+                self.assert_layout(page, nav.get_by_role("link").all(), width)
+
+                buttons = page.get_by_role("button")
+                expect(buttons).to_have_count(20)
+                display = page.get_by_role("status", name="Calculator display")
+                self.assert_layout(page, [display, *buttons.all()], width)
+                for name in ("8", "Divide", "0", "Equals"):
+                    page.get_by_role("button", name=name, exact=True).click()
+                expect(display).to_have_text("Cannot divide by zero")
+                self.assert_layout(page, [display, *buttons.all()], width)
+                for name in ("AC (All clear)", "6", "Multiply"):
+                    page.get_by_role("button", name=name, exact=True).click()
+                multiply = page.get_by_role("button", name="Multiply", exact=True)
+                expect(multiply).to_have_attribute("aria-pressed", "true")
+                page.get_by_role("button", name="7", exact=True).click()
+                page.get_by_role("button", name="Equals", exact=True).click()
+                expect(display).to_have_text("42")
+                expect(multiply).to_have_attribute("aria-pressed", "false")
+
+                nav.get_by_role("link", name="About", exact=True).click()
+                expect(page).to_have_url(f"{self.site}/index.html#about")
+                expect(page.locator("#about:target")).to_be_in_viewport()
+                nav.get_by_role("link", name="Contact", exact=True).click()
+                expect(page).to_have_url(f"{self.site}/index.html#contact")
+                expect(page.locator("#contact:target")).to_be_in_viewport()
+
+    def assert_text_contrast(self, element, surface=None):
+        def luminance(rgb):
+            channels = [int(channel) / 255 for channel in rgb.removeprefix("rgb(").removesuffix(")").split(", ")]
+            linear = [value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4 for value in channels]
+            return sum(value * weight for value, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        foreground = element.evaluate("node => getComputedStyle(node).color")
+        background = (surface if surface is not None else element).evaluate("node => getComputedStyle(node).backgroundColor")
+        dark, light = sorted((luminance(foreground), luminance(background)))
+        self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5, (foreground, background))
+
+    def test_shared_surfaces_palette_and_contrast(self):
+        with self.browser.new_context(reduced_motion="reduce") as context:
+            page = context.new_page()
+            page.goto(f"{self.site}/index.html")
+            about = page.locator("#about")
+            contact = page.locator("#contact")
+            expect(about).to_have_css("border-top-color", "rgb(32, 76, 176)")
+            expect(contact).to_have_css("border-top-color", "rgb(7, 100, 81)")
+            for section in (about, contact):
+                self.assert_text_contrast(section.locator("p"), section)
+            header = page.locator(".site-header")
+            card_radius = about.evaluate("node => getComputedStyle(node).borderRadius")
+            card_surface = about.evaluate("node => getComputedStyle(node).backgroundColor")
+            header_surface = header.evaluate("node => getComputedStyle(node).backgroundColor")
+            welcome = page.get_by_role("region", name="Welcome")
+            gradient = welcome.evaluate("node => getComputedStyle(node).backgroundImage")
+            self.assertIn("linear-gradient", gradient)
+            self.assert_text_contrast(welcome.locator("p"), welcome)
+
+            page.get_by_role("link", name="Calculator", exact=True).click()
+            expect(header).to_have_css("background-color", header_surface)
+            panel = page.get_by_role("region", name="Calculator")
+            expect(panel).to_have_css("border-radius", card_radius)
+            expect(panel).to_have_css("background-color", card_surface)
+            expect(panel).to_have_css("border-top-color", "rgb(82, 46, 176)")
+            equals = page.get_by_role("button", name="Equals", exact=True)
+            self.assert_text_contrast(equals)
+            equals.hover()
+            expect(equals).to_have_css("background-color", "rgb(32, 76, 176)")
+            self.assert_text_contrast(equals)
+            self.assert_text_contrast(page.get_by_role("status", name="Calculator display"))

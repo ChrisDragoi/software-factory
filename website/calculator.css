@@ -1,21 +1,21 @@
 .calculator {
-  width: min(100%, 26rem);
+  width: min(100%, 28rem);
   margin-inline: auto;
-  padding: clamp(1rem, 4vw, 2rem);
-  border-radius: 0.75rem;
-  background: #e4efe8;
+  border-top: 0.25rem solid var(--purple);
 }
 
 .calculator-display {
   display: block;
-  min-height: 3.5rem;
-  margin-block: 1rem;
-  padding: 0.5rem 0.75rem;
-  border: 1px solid #d5ded8;
-  border-radius: 0.5rem;
-  background: #faf9f6;
+  min-height: 4.5rem;
+  margin-block: 1.25rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--blue-soft);
+  color: var(--ink);
   font-size: clamp(1.25rem, 5vw, 2rem);
   font-variant-numeric: tabular-nums;
+  font-weight: 650;
   text-align: end;
   overflow-wrap: anywhere;
 }
@@ -23,37 +23,47 @@
 .calculator-keys {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0.5rem;
+  gap: clamp(0.375rem, 1.5vw, 0.65rem);
 }
 
 .calculator-keys button {
-  min-height: 2.75rem;
+  min-height: 3rem;
   padding: 0.25rem;
-  border: 1px solid #d5ded8;
-  border-radius: 0.5rem;
-  background: #faf9f6;
-  color: #23332f;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--ink);
   font: inherit;
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
+  transition: background-color var(--motion), color var(--motion), border-color var(--motion);
+}
+
+.calculator-keys [data-action] {
+  background-color: var(--mint-soft);
+  color: var(--teal);
+}
+
+.calculator-keys [data-operator] {
+  background-color: var(--purple-soft);
+  color: var(--purple);
 }
 
 .calculator-keys button:hover {
-  background: #d5ded8;
+  border-color: var(--blue);
+  background-color: var(--blue-soft);
+  color: var(--blue);
 }
 
-.calculator-keys button:focus-visible {
-  outline: 2px solid #173c34;
-  outline-offset: 2px;
-}
-
+.calculator-keys button:active,
 .calculator-keys [data-action="equals"],
 .calculator-keys [aria-pressed="true"] {
-  background: #173c34;
-  color: #fff;
+  border-color: transparent;
+  background-color: var(--purple);
+  color: var(--on-accent);
 }
 
 .calculator-keys [data-action="equals"]:hover,
 .calculator-keys [aria-pressed="true"]:hover {
-  background: #28564b;
+  background-color: var(--blue);
 }

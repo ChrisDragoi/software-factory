@@ -54,15 +54,34 @@ class BrowserTests(unittest.TestCase):
 
         links = page.locator("nav a[href]")
         self.assertGreater(links.count(), 0)
+        home = urlsplit(self.url)
+        sections = set()
         for link in links.all():
             href = link.get_attribute("href")
-            target = urlsplit(urljoin(self.url, href))
-            self.assertEqual((target.netloc, target.path), (urlsplit(self.url).netloc, "/"))
-            self.assertTrue(target.fragment, href)
-            link.click()
-            page.wait_for_url(urljoin(self.url, href), timeout=5000)
-            self.assertTrue(page.evaluate("(id) => !!document.getElementById(id)", unquote(target.fragment)))
+            url = urljoin(self.url, href)
+            target = urlsplit(url)
+            self.assertEqual((target.scheme, target.netloc), (home.scheme, home.netloc), href)
+            if target.path == home.path:
+                self.assertTrue(target.fragment, href)
+                link.click()
+                sections.add(unquote(target.fragment))
+            else:
+                document_url = target._replace(fragment="").geturl()
+                with page.expect_response(
+                    lambda response: response.url == document_url
+                    and response.request.is_navigation_request()
+                    and response.frame == page.main_frame
+                ) as navigation:
+                    link.click()
+                self.assertTrue(navigation.value.ok, href)
+            page.wait_for_url(url, timeout=5000)
+            if target.fragment:
+                self.assertTrue(page.evaluate("(id) => !!document.getElementById(id)", unquote(target.fragment)), href)
             self.assert_no_overflow(page)
+            if target.path != home.path:
+                response = page.goto(self.url)
+                self.assertTrue(response and response.ok)
+        self.assertTrue({"home", "about", "contact"} <= sections, sections)
         self.assertFalse(errors, "\n".join(errors))
 
     def assert_no_overflow(self, page):

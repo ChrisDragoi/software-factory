@@ -41,6 +41,8 @@ class PullRequest:
     merge_commit_sha: str | None = None
     base_repository_id: int | None = None
     head_repository_id: int | None = None
+    base_repository: str | None = None
+    head_repository: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +60,10 @@ class PullRequestFile:
 class PullRequestReview:
     id: int
     state: str
-    commit_sha: str
+    commit_sha: str | None
+    body: str | None = None
+    reviewer_id: int | None = None
+    reviewer_type: str | None = None
 
 
 class GitHubError(RuntimeError):
@@ -112,6 +117,11 @@ def _repository_id(side: dict) -> int | None:
     return _field(repo, "id", int) if repo is not None else None
 
 
+def _repository_name(side: dict) -> str | None:
+    repo = _field(side, "repo", dict, optional=True)
+    return _field(repo, "full_name", str, optional=True) if repo is not None else None
+
+
 def _pull_request(data) -> PullRequest:
     head = _field(data, "head", dict)
     base = _field(data, "base", dict)
@@ -126,6 +136,8 @@ def _pull_request(data) -> PullRequest:
         _field(data, "merge_commit_sha", str, optional=True),
         _repository_id(base),
         _repository_id(head),
+        _repository_name(base),
+        _repository_name(head),
     )
 
 
@@ -210,7 +222,7 @@ class GitHubClient:
             with self._opener.open(request, timeout=self._timeout) as response:
                 raw = response.read() if max_bytes is None else response.read(max_bytes + 1)
                 if max_bytes is not None and len(raw) > max_bytes:
-                    raise GitHubResponseError("GitHub Actions metadata exceeds the size limit")
+                    raise GitHubResponseError("GitHub response exceeds the size limit")
                 data = json.loads(raw)
                 next_page = bool(_NEXT_LINK.search(response.headers.get("Link", "")))
                 return data, next_page
@@ -272,6 +284,28 @@ class GitHubClient:
             if not next_page:
                 return files
         return files
+
+    def list_pull_request_reviews(self, pr_number: int) -> list[PullRequestReview]:
+        """Read submitted reviews in GitHub's chronological order."""
+        _positive_number(pr_number)
+        reviews = []
+        for page in range(1, 11):
+            data, next_page = self._request(
+                f"/pulls/{pr_number}/reviews?per_page=100&page={page}", max_bytes=_MAX_ACTIONS_JSON,
+            )
+            if not isinstance(data, list):
+                raise GitHubResponseError("Unexpected GitHub review response structure")
+            for item in data:
+                user = _field(item, "user", dict, optional=True)
+                reviews.append(PullRequestReview(
+                    _field(item, "id", int), _field(item, "state", str),
+                    _field(item, "commit_id", str, optional=True), _field(item, "body", str, optional=True),
+                    _field(user, "id", int) if user is not None else None,
+                    _field(user, "type", str) if user is not None else None,
+                ))
+            if not next_page:
+                return reviews
+        raise GitHubResponseError("GitHub review history exceeds the page limit")
 
     def get_workflow(self, filename: str) -> dict:
         if not re.fullmatch(r"[A-Za-z0-9_-]+\.ya?ml", filename):

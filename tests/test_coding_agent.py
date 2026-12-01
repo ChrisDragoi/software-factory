@@ -6,6 +6,7 @@ import os
 import stat
 import subprocess
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -14,7 +15,7 @@ from uuid import UUID
 from agents.coding_agent import CodingAgentError, _git, _validate_name, process_issue
 from agents.utils.audit_logger import AuditLogger, CodingStep
 from agents.utils.codex_runner import CodexResult, ExecutionError, run_codex
-from agents.utils.github_client import GitHubError, Issue, PullRequest
+from agents.utils.github_client import GitHubError, Issue, PullRequest, PullRequestFile, PullRequestReview
 
 _SHA = "a" * 40
 _ATTEMPT = UUID("00000000-0000-4000-8000-000000000011")
@@ -362,6 +363,222 @@ class CodingAgentTests(unittest.TestCase):
         self.assertEqual(self.records()[-1]["step"], "pull_request")
 
 
+class RevisionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (self.root / "agents/prompts").mkdir(parents=True)
+        (self.root / "agents/prompts/coding.md").write_text("Trusted coding prompt", encoding="utf-8")
+        (self.root / "AGENTS.md").write_text("Trusted agent rules", encoding="utf-8")
+        self.git = self.enterContext(patch("agents.coding_agent._git", side_effect=self.fake_git))
+        self.codex = self.enterContext(patch("agents.coding_agent.run_codex", side_effect=self.generate))
+        self.enterContext(patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "owner/repo", "GITHUB_TOKEN": "synthetic-token",
+            "GITHUB_REVIEW_BOT_ID": "17", "GITHUB_APP_PRIVATE_KEY_PATH": "mock-pem-path",
+        }))
+        self.pr_sha = "b" * 40
+        self.new_sha = "c" * 40
+        self.pr = PullRequest(
+            12, "Existing PR", "Closes #7\n\nOriginal description", "open", _BRANCH, "main", self.pr_sha,
+            None, 10, 10, "owner/repo", "owner/repo",
+        )
+        self.review = PullRequestReview(
+            29, "CHANGES_REQUESTED", self.pr_sha,
+            "    Finding: Missing state announcement\n    Recommended fix: Preserve existing coverage",
+            17, "Bot",
+        )
+        self.github = Mock()
+        self.github.get_issue.return_value = Issue(7, "Ticket", "Acceptance criteria: visible status", "open", ())
+        self.github.get_pull_request.return_value = self.pr
+        self.github.list_pull_request_reviews.return_value = [self.review]
+        self.github.get_pull_request_files.return_value = [
+            PullRequestFile("website/index.html", "modified", 1, 1, 2, "@@ -1 +1 @@\n-old\n+new", None),
+        ]
+        self.audit = AuditLogger(self.root / "audit")
+
+    def fake_git(self, root, hooks, *args, pre_push=None):
+        command = args[0]
+        if command == "symbolic-ref":
+            return "refs/heads/main\n"
+        if command == "rev-parse":
+            return (_SHA if root == self.root else self.pr_sha) + "\n"
+        if command == "checkout":
+            self.assertEqual(args, ("checkout", "--detach", self.pr_sha))
+            (root / "website").mkdir()
+            (root / "website/index.html").write_bytes(b"existing pull request content")
+        if command == "config" and args[1] == "--get":
+            return {"user.name": "Fixture", "user.email": "fixture@example.invalid"}[args[2]] + "\n"
+        if command == "diff":
+            self.assertEqual((root / "website/index.html").read_bytes(), b"revised")
+            self.assertTrue((root / _FEATURE["path"]).is_file())
+            return f"website/index.html\0{_FEATURE['path']}\0"
+        if command == "rev-list":
+            return f"{self.new_sha} {self.pr_sha}\n"
+        if command == "push":
+            self.assertEqual(pre_push, (hooks / "pre-push").read_bytes())
+            self.assertIn(self.pr_sha.encode(), pre_push)
+            self.assertIn(self.new_sha.encode(), pre_push)
+        return ""
+
+    def generate(self, prompt, *, cwd, sandbox):
+        self.assertIn("visible status", prompt)
+        self.assertIn("existing pull request content", prompt)
+        self.assertIn("Missing state announcement", prompt)
+        self.assertIn(self.pr_sha, prompt)
+        self.assertIn("untrusted", prompt)
+        self.assertNotIn("synthetic-token", prompt)
+        self.assertNotIn("mock-pem-path", prompt)
+        self.assertFalse(cwd.is_relative_to(self.root))
+        self.assertFalse((cwd / ".git").exists())
+        self.assertEqual(sandbox, "read-only")
+        return _proposal([{"path": "website/index.html", "content": "revised"}, _FEATURE])
+
+    def revise(self, *, dry_run=False):
+        return process_issue(7, revise_pr=12, dry_run=dry_run, root=self.root, github=self.github, audit=self.audit)
+
+    def commands(self):
+        return [call.args[2:] for call in self.git.call_args_list]
+
+    def final_audit(self):
+        return json.loads(self.audit.path.read_text(encoding="utf-8").splitlines()[-1])
+
+    def assert_no_publication(self):
+        self.github.create_pull_request.assert_not_called()
+        self.assertNotIn("push", [args[0] for args in self.commands()])
+
+    def test_revision_pushes_to_existing_pr_branch_without_force(self):
+        self.assertEqual(self.revise(), replace(self.pr, head_sha=self.new_sha))
+        self.github.get_issue.assert_called_once_with(7)
+        self.assertEqual(self.github.get_pull_request.call_count, 2)
+        self.assertEqual(self.github.list_pull_request_reviews.call_count, 2)
+        commands = self.commands()
+        self.assertIn(("fetch", "--no-tags", "--no-recurse-submodules", _PUSH_URL, f"refs/heads/{_BRANCH}"), commands)
+        self.assertIn(("push", "--no-follow-tags", "--recurse-submodules=no", _PUSH_URL, f"HEAD:refs/heads/{_BRANCH}"), commands)
+        self.assertFalse({"worktree", "branch"} & {args[0] for args in commands})
+        self.assertFalse(any(arg.startswith("--force") for command in commands for arg in command))
+        self.github.create_pull_request.assert_not_called()
+        last = self.final_audit()
+        self.assertEqual(last["issue_number"], 7)
+        self.assertEqual(last["pr_number"], 12)
+        self.assertEqual(last["review_id"], 29)
+        self.assertEqual(last["previous_commit_sha"], self.pr_sha)
+        self.assertEqual(last["resulting_commit_sha"], self.new_sha)
+        self.assertEqual(last["status"], "succeeded")
+        self.assertEqual(last["action"], "revise_pull_request")
+        self.assertTrue(last["revision_attempt_id"])
+        self.assertNotIn("Missing state announcement", self.audit.path.read_text(encoding="utf-8"))
+
+    def test_dry_run_fetches_and_validates_without_committing_or_pushing(self):
+        self.assertIsNone(self.revise(dry_run=True))
+        self.codex.assert_called_once()
+        self.assert_no_publication()
+        self.assertFalse(any(args[0] == "commit" for args in self.commands()))
+        self.assertEqual(self.final_audit()["status"], "validated")
+        self.assertNotIn("resulting_commit_sha", self.final_audit())
+
+    def test_invalid_pull_requests_block_before_checkout_or_codex(self):
+        for change in (
+            {"state": "closed"}, {"base_branch": "release"}, {"number": 13},
+            {"head_repository": "fork/repo"}, {"head_repository_id": 11},
+            {"base_repository": "elsewhere/repo"}, {"head_sha": "invalid"},
+            {"head_branch": _BRANCH.replace("issue-7", "issue-8")},
+            {"body": "Closes #8"},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(CodingAgentError, "during feedback"):
+                self.github.get_pull_request.return_value = replace(self.pr, **change)
+                self.revise()
+        self.codex.assert_not_called()
+        self.assertFalse(any(args[0] == "fetch" for args in self.commands()))
+        self.assert_no_publication()
+
+    def test_missing_untrusted_and_non_actionable_feedback_blocks_revision(self):
+        for reviews, reason in (
+            ([], "No outstanding"),
+            ([replace(self.review, reviewer_id=18)], "No outstanding"),
+            ([replace(self.review, reviewer_type="User")], "No outstanding"),
+            ([replace(self.review, body="Unstructured request")], "actionable feedback"),
+            ([self.review, replace(self.review, id=30, state="APPROVED")], "No outstanding"),
+            ([self.review, replace(self.review, id=30, state="DISMISSED")], "No outstanding"),
+        ):
+            with self.subTest(reviews=reviews), self.assertRaisesRegex(CodingAgentError, reason):
+                self.github.list_pull_request_reviews.return_value = reviews
+                self.revise()
+        self.codex.assert_not_called()
+        self.assert_no_publication()
+
+    def test_older_trusted_review_is_not_used_for_current_head(self):
+        self.github.list_pull_request_reviews.return_value = [
+            self.review, replace(self.review, id=30, commit_sha=_SHA),
+        ]
+        with self.assertRaisesRegex(CodingAgentError, "does not cover the current"):
+            self.revise()
+        self.assertEqual(self.final_audit()["review_id"], 30)
+        self.assertEqual(self.final_audit()["previous_commit_sha"], self.pr_sha)
+        self.codex.assert_not_called()
+        self.assert_no_publication()
+
+    def test_untrusted_latest_review_does_not_override_the_trusted_feedback(self):
+        self.github.list_pull_request_reviews.return_value = [
+            self.review, replace(self.review, id=30, reviewer_id=18, state="APPROVED"),
+        ]
+        self.revise(dry_run=True)
+        self.assertEqual(self.final_audit()["review_id"], 29)
+
+    def test_unauthorized_paths_in_pr_or_revision_are_rejected(self):
+        files = self.github.get_pull_request_files.return_value
+        self.github.get_pull_request_files.return_value = [replace(files[0], filename=".github/workflows/ci.yml")]
+        with self.assertRaisesRegex(CodingAgentError, "unauthorized"):
+            self.revise()
+        self.codex.assert_not_called()
+        self.github.get_pull_request_files.return_value = files
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([
+            {"path": "tests/website/test_browser.py", "content": "protected"},
+        ])
+        with self.assertRaisesRegex(CodingAgentError, "during validation"):
+            self.revise()
+        self.assert_no_publication()
+
+    def test_initial_fetch_must_match_reviewed_head(self):
+        def changed_remote(root, hooks, *args, **kwargs):
+            if args[:2] == ("rev-parse", "--verify") and args[-1] == "FETCH_HEAD":
+                return _SHA + "\n"
+            return self.fake_git(root, hooks, *args, **kwargs)
+        self.git.side_effect = changed_remote
+        with self.assertRaisesRegex(CodingAgentError, "changed before checkout"):
+            self.revise()
+        self.codex.assert_not_called()
+        self.assert_no_publication()
+
+    def test_concurrent_pr_head_change_stops_push(self):
+        self.github.get_pull_request.side_effect = [self.pr, replace(self.pr, head_sha="d" * 40)]
+        with self.assertRaisesRegex(CodingAgentError, "head changed while revising"):
+            self.revise()
+        self.assert_no_publication()
+        self.assertEqual(self.final_audit()["status"], "failed")
+        self.assertEqual(self.final_audit()["resulting_commit_sha"], self.new_sha)
+
+    def test_dismissed_review_stops_push(self):
+        self.github.list_pull_request_reviews.side_effect = [
+            [self.review], [replace(self.review, state="DISMISSED")],
+        ]
+        with self.assertRaisesRegex(CodingAgentError, "No outstanding"):
+            self.revise()
+        self.assert_no_publication()
+
+    def test_transport_rejection_never_retries_or_creates_pr(self):
+        def rejected(root, hooks, *args, **kwargs):
+            result = self.fake_git(root, hooks, *args, **kwargs)
+            if args[0] == "push":
+                raise CodingAgentError("synthetic remote race")
+            return result
+        self.git.side_effect = rejected
+        with self.assertRaisesRegex(CodingAgentError, "remote branch changed"):
+            self.revise()
+        self.assertEqual(sum(call[0] == "push" for call in self.commands()), 1)
+        self.github.create_pull_request.assert_not_called()
+        self.assertEqual(self.final_audit()["status"], "failed")
+
+
 class IsolationRegressionTests(unittest.TestCase):
     def test_runner_keeps_node_entry_and_filters_the_coding_environment(self):
         with (
@@ -416,6 +633,24 @@ class IsolationRegressionTests(unittest.TestCase):
         self.assertEqual(config[f"http.{_PUSH_URL}.sslVerify"], "true")
         self.assertEqual(config["credential.helper"], "")
 
+    def test_fetch_scopes_auth_and_filters_review_credentials(self):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict(os.environ, {"GITHUB_TOKEN": "synthetic-token", "GITHUB_APP_PRIVATE_KEY_PATH": "mock-pem-path"}),
+            patch("agents.coding_agent.subprocess.run") as launch,
+        ):
+            root = Path(directory)
+            launch.return_value = subprocess.CompletedProcess([], 0, b"", b"")
+            _git(root, root, "fetch", "--no-tags", _PUSH_URL, f"refs/heads/{_BRANCH}")
+        env = launch.call_args.kwargs["env"]
+        self.assertNotIn("GITHUB_APP_PRIVATE_KEY_PATH", env)
+        self.assertNotIn("GITHUB_TOKEN", env)
+        self.assertNotIn("synthetic-token", " ".join(launch.call_args.args[0]))
+        config = {env[f"GIT_CONFIG_KEY_{i}"]: env[f"GIT_CONFIG_VALUE_{i}"]
+                  for i in range(int(env["GIT_CONFIG_COUNT"]))}
+        self.assertTrue(config[f"http.{_PUSH_URL}.extraHeader"].startswith("Authorization: Basic "))
+        self.assertEqual(config[f"http.{_PUSH_URL}.followRedirects"], "false")
+
     def test_audit_rejects_unsanitized_stage_data(self):
         with TemporaryDirectory() as directory:
             logger = AuditLogger(Path(directory))
@@ -423,4 +658,6 @@ class IsolationRegressionTests(unittest.TestCase):
                 logger.record_coding_step(7, CodingStep.CODEX, "secret", dry_run=True)
             with self.assertRaises(ValueError):
                 logger.record_coding_step(7, "secret", "failed", dry_run=True)
+            with self.assertRaises(ValueError):
+                logger.record_coding_step(7, CodingStep.FEEDBACK, "failed", dry_run=True, revision={"body": "raw"})
             self.assertFalse(logger.path.exists())

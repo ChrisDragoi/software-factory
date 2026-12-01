@@ -34,6 +34,7 @@ class AuditAction(str, Enum):
     """Action labels accepted by the audit schema."""
 
     IMPLEMENT_ISSUE = "implement_issue"
+    REVISE_PULL_REQUEST = "revise_pull_request"
     REVIEW_PULL_REQUEST = "review_pull_request"
     REPAIR_FAILURE = "repair_failure"
 
@@ -41,6 +42,8 @@ class AuditAction(str, Enum):
 class CodingStep(str, Enum):
     PREFLIGHT = "preflight"
     ISSUE = "issue"
+    FEEDBACK = "feedback"
+    CHECKOUT = "checkout"
     WORKSPACE = "workspace"
     CODEX = "codex"
     VALIDATION = "validation"
@@ -91,7 +94,8 @@ class AuditLogger:
         self.path = directory / "executions.jsonl"
 
     def record_coding_step(
-        self, issue_number: int, step: CodingStep, outcome: str, *, dry_run: bool
+        self, issue_number: int, step: CodingStep, outcome: str, *, dry_run: bool,
+        revision: dict | None = None,
     ) -> None:
         """Record an orchestration event using only allowlisted values."""
         if type(issue_number) is not int or not 0 < issue_number <= 2**63 - 1:
@@ -101,14 +105,31 @@ class AuditLogger:
             or outcome not in ("succeeded", "failed", "no_changes", "validated")
         ):
             raise ValueError("Unsupported coding audit event")
+        metadata = {}
+        if revision is not None:
+            if type(revision) is not dict:
+                raise ValueError("Invalid revision audit metadata")
+            for key, value in revision.items():
+                if key in ("pr_number", "review_id"):
+                    valid = type(value) is int and 0 < value <= 2**63 - 1
+                elif key == "revision_attempt_id":
+                    valid = isinstance(value, str) and _THREAD_ID.fullmatch(value) is not None
+                else:
+                    valid = key in ("previous_commit_sha", "resulting_commit_sha") and (
+                        isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+                    )
+                if not valid:
+                    raise ValueError("Invalid revision audit metadata")
+                metadata[key] = value
         self._append({
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "agent": AgentIdentity.CODING.value,
-            "action": AuditAction.IMPLEMENT_ISSUE.value,
+            "action": (AuditAction.REVISE_PULL_REQUEST if revision is not None else AuditAction.IMPLEMENT_ISSUE).value,
             "issue_number": issue_number,
             "step": step.value,
             "status": outcome,
             "dry_run": dry_run,
+            **metadata,
         })
 
     def record_review_step(

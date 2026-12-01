@@ -261,3 +261,68 @@ if ($worktreeResult -ne 0 -or $historyResult -ne 0) {
     throw "Gitleaks failed (file scan $worktreeResult, history scan $historyResult). Exit 23 means findings."
 }
 ```
+
+
+## Milestone 1 production deployment
+
+The [Pages workflow](.github/workflows/deploy.yml) runs when a push to
+`main` changes `website/`. The preparation job checks out the exact push
+commit and uploads only the static website files. It does not execute product
+scripts. The production job uses the protected `github-pages` environment and
+publishes the same run's artifact. The workflow serializes production runs.
+The official upload action excludes hidden files, and the workflow rejects
+symbolic links and hard links from the site.
+
+### Configure GitHub before the first deployment
+
+1. Open **Settings > Environments > github-pages**. If the environment is
+   missing, click **New environment**, enter `github-pages`, and click
+   **Configure environment**.
+2. Enable **Required reviewers** and select **ChrisDragoi**, the human
+   repository owner, as the sole reviewer. Leave **Prevent self-review**
+   unchecked so the owner can approve a deployment triggered by their own
+   merge in this solo project.
+3. Uncheck **Allow administrators to bypass configured protection rules**.
+4. Under **Deployment branches and tags**, select **Selected branches and
+   tags**. Add a **Branch** rule for exactly `main` and remove any other
+   branch or tag rules. Save the environment protection rules.
+5. Open **Settings > Pages > Build and deployment > Source** and select
+   **GitHub Actions**. Use the repository's existing Pages workflow.
+6. Verify all of the above before merging a website change. Keep the existing
+   protected PR merge and required **CI Gate** on `main`. The workflow
+   verifies the required owner review rule before uploading an artifact.
+   Administrator bypass and the branch rule are configured in GitHub settings.
+
+[GitHub environment settings](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+and [Pages publishing source](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site).
+
+### Demonstrate the ticket-to-production flow
+
+1. Open a product issue with acceptance criteria. Run the Coding Agent for
+   that issue and confirm its PR links to the issue and includes feature tests.
+2. Wait for **CI Gate** on the PR. Run the independent Review Agent against
+   the same PR and issue. Check its published exact-commit review and the
+   corresponding CI evidence. Merge through the protected GitHub PR after
+   the required checks and review are satisfied.
+3. In **Actions > Deploy website to GitHub Pages**, open the run for the
+   commit that landed on `main`. Confirm that **Prepare website artifact**
+   succeeded and **Deploy production** is waiting for review. The artifact
+   is retained for seven days.
+4. As **ChrisDragoi**, click **Review deployments**, select
+   **github-pages**, and click **Approve and deploy**. Include the issue or
+   PR number in the approval comment to make the decision easy to trace.
+5. After **Deploy production** succeeds, open its environment URL from the
+   run or **Deployments > github-pages** and verify the ticket's acceptance
+   criteria on the live site.
+
+For the M1 evidence, record the issue and PR links, the PR head SHA, and the
+CI run and attempt from the Review Agent's `ci` and `ci_recheck` entries in
+`audit/local/executions.jsonl`. Match the Coding Agent entries by issue number
+and the Review Agent entries by issue and PR numbers. Link the deployment run
+and record its exact `main` SHA, the `github-pages` approval, and the final
+environment URL. The deployed SHA is the commit that landed on `main`.
+Keep the local audit file private.
+
+GitHub's [workflow review history endpoint](https://docs.github.com/en/rest/actions/workflow-runs#get-the-review-history-for-a-workflow-run)
+also exposes the approval state, reviewer, comment, and environment for a
+specific deployment run.

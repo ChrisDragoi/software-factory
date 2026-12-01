@@ -1,1 +1,85 @@
-# Placeholder for the deployment workflow.
+name: Deploy website to GitHub Pages
+run-name: Deploy Pages @ ${{ github.sha }}
+
+on:
+  push:
+    branches: [main]
+    paths: ['website/**']
+
+permissions: {}
+
+concurrency:
+  group: github-pages-production
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare website artifact
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Verify the Human Gate is configured
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from urllib.request import urlopen
+
+          url = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/environments/github-pages"
+          owner = os.environ["GITHUB_REPOSITORY_OWNER"].casefold()
+          try:
+              with urlopen(url, timeout=15) as response:
+                  rules = json.load(response)["protection_rules"]
+              rule, = (rule for rule in rules if rule["type"] == "required_reviewers")
+              reviewer, = rule["reviewers"]
+              valid = (
+                  rule["prevent_self_review"] is False
+                  and reviewer["type"] == "User"
+                  and reviewer["reviewer"]["login"].casefold() == owner
+              )
+          except (OSError, ValueError, TypeError, KeyError, AttributeError):
+              valid = False
+          if not valid:
+              raise SystemExit("Configure github-pages with the repository owner as its only required reviewer and disable Prevent self-review.")
+          PY
+
+      - name: Check out the deployment commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify artifact source
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -d website
+          test -f website/index.html
+          unsafe="$(find website \( -type l -o -type f -links +1 \) -print -quit)"
+          if [[ -n "$unsafe" ]]; then
+            echo "Pages source must not contain symbolic links or hard links."
+            exit 1
+          fi
+          echo "Preparing website/ from $GITHUB_SHA for run $GITHUB_RUN_ID."
+
+      - name: Upload website artifact
+        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
+        with:
+          path: website/
+          retention-days: 7
+
+  deploy:
+    name: Deploy production
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy the website artifact
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

@@ -103,9 +103,7 @@ function selectOperator(operator) {
 }
 
 function deleteDigit() {
-  // Exponential results are displayed as a unit and a new digit starts an entry.
-  if (entry.includes("e")) return;
-  entry = entry.slice(0, -1);
+  entry = editableDecimal(entry).slice(0, -1);
   if (entry === "" || entry === "-") entry = "0";
   entryValue = null;
   replaceEntry = false;

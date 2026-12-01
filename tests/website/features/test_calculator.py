@@ -31,10 +31,13 @@ class TestCalculator(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
-        context = self.browser.new_context()
+        self.errors = []
+        self.open_calculator()
+
+    def open_calculator(self, **context_options):
+        context = self.browser.new_context(**context_options)
         self.addCleanup(context.close)
         self.page = context.new_page()
-        self.errors = []
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.goto(self.home)
         self.navigation().get_by_role("link", name="Calculator", exact=True).click()
@@ -75,6 +78,14 @@ class TestCalculator(unittest.TestCase):
         expect(self.display).to_have_text("12")
         self.press("Add", "4", "5", "DEL (Delete last digit)", "Equals")
         expect(self.display).to_have_text("16")
+
+    def test_delete_on_percentage_in_scientific_notation(self):
+        self.press("0", "Decimal point", *"00001", "Percent")
+        expect(self.display).to_have_text("1e-7")
+        self.press("DEL (Delete last digit)")
+        expect(self.display).to_have_text("0.0000000")
+        self.press("Add", "0", "Equals")
+        expect(self.display).to_have_text("0")
 
     def test_percent_converted_right_operand_remains_editable(self):
         self.press("1", "Add", "5", "0", "Percent")
@@ -124,34 +135,53 @@ class TestCalculator(unittest.TestCase):
         expect(self.display).to_have_text("2")
         self.assertEqual(self.errors, [])
 
-    def test_navigation_and_responsive_layout(self):
+    def assert_calculator_layout(self, width):
         calculator = self.page.get_by_role("region", name="Calculator")
         buttons = calculator.get_by_role("button")
-        for width, height in ((1280, 800), (320, 640)):
-            with self.subTest(width=width):
-                self.page.set_viewport_size({"width": width, "height": height})
-                expect(calculator).to_be_visible()
-                expect(self.display).to_be_visible()
-                expect(buttons).to_have_count(20)
-                self.assertEqual(
-                    self.page.locator("html").evaluate("element => element.scrollWidth"),
-                    width,
-                )
-                panel = calculator.bounding_box()
-                self.assertGreater(panel["x"], 0)
-                self.assertLess(panel["x"] + panel["width"], width)
-                for name in map(str, range(10)):
-                    expect(calculator.get_by_role("button", name=name, exact=True)).to_be_visible()
-                for button in buttons.all():
-                    box = button.bounding_box()
-                    self.assertIsNotNone(box)
-                    self.assertGreaterEqual(box["x"], panel["x"])
-                    self.assertLessEqual(box["x"] + box["width"], panel["x"] + panel["width"])
-                    self.assertGreaterEqual(box["height"], 44)
-                self.press("AC (All clear)", "2", "Add", "3", "Equals")
-                expect(self.display).to_have_text("5")
-                self.navigation().get_by_role("link", name="Home", exact=True).click()
-                expect(self.page).to_have_url(self.home)
-                expect(self.page.get_by_role("heading", name="Welcome")).to_be_visible()
-                self.navigation().get_by_role("link", name="Calculator", exact=True).click()
-                expect(self.page).to_have_url(self.calculator)
+        expect(calculator).to_be_visible()
+        expect(self.display).to_be_visible()
+        expect(buttons).to_have_count(20)
+        self.assertEqual(self.page.evaluate("window.innerWidth"), width)
+        self.assertEqual(
+            self.page.locator("html").evaluate("element => element.scrollWidth"),
+            width,
+        )
+        panel = calculator.bounding_box()
+        self.assertIsNotNone(panel)
+        self.assertGreater(panel["x"], 0)
+        self.assertLess(panel["x"] + panel["width"], width)
+        for name in map(str, range(10)):
+            expect(calculator.get_by_role("button", name=name, exact=True)).to_be_visible()
+        for button in buttons.all():
+            box = button.bounding_box()
+            self.assertIsNotNone(box)
+            self.assertGreaterEqual(box["x"], panel["x"])
+            self.assertLessEqual(box["x"] + box["width"], panel["x"] + panel["width"])
+            self.assertGreaterEqual(box["height"], 44)
+
+    def assert_navigation_round_trip(self):
+        self.navigation().get_by_role("link", name="Home", exact=True).click()
+        expect(self.page).to_have_url(self.home)
+        expect(self.page.get_by_role("heading", name="Welcome")).to_be_visible()
+        self.navigation().get_by_role("link", name="Calculator", exact=True).click()
+        expect(self.page).to_have_url(self.calculator)
+
+    def test_navigation_and_desktop_layout(self):
+        self.page.set_viewport_size({"width": 1280, "height": 800})
+        self.assert_calculator_layout(1280)
+        self.press("AC (All clear)", "2", "Add", "3", "Equals")
+        expect(self.display).to_have_text("5")
+        self.assert_navigation_round_trip()
+
+    def test_navigation_and_mobile_touch_layout(self):
+        self.open_calculator(
+            viewport={"width": 320, "height": 640},
+            is_mobile=True,
+            has_touch=True,
+            device_scale_factor=2,
+        )
+        self.assert_calculator_layout(320)
+        for name in ("AC (All clear)", "2", "Add", "3", "Equals"):
+            self.page.get_by_role("button", name=name, exact=True).tap()
+        expect(self.display).to_have_text("5")
+        self.assert_navigation_round_trip()

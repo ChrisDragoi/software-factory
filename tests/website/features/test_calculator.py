@@ -3,11 +3,23 @@ import threading
 import unittest
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
 
-class QuietHandler(SimpleHTTPRequestHandler):
+class ProjectSiteHandler(SimpleHTTPRequestHandler):
+    project_prefix = "/project"
+
+    def send_head(self):
+        if not urlsplit(self.path).path.startswith(self.project_prefix + "/"):
+            self.send_error(404)
+            return None
+        return super().send_head()
+
+    def translate_path(self, path):
+        return super().translate_path(path.removeprefix(self.project_prefix))
+
     def log_message(self, format, *args):
         pass
 
@@ -15,17 +27,17 @@ class QuietHandler(SimpleHTTPRequestHandler):
 class TestCalculator(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        root = Path(__file__).resolve().parents[3]
-        # Mount the repository on loopback and visit the site under a path prefix.
-        handler = functools.partial(QuietHandler, directory=str(root))
+        website = Path(__file__).resolve().parents[3] / "website"
+        handler = functools.partial(ProjectSiteHandler, directory=str(website))
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         cls.addClassCleanup(server.server_close)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         cls.addClassCleanup(worker.join)
         cls.addClassCleanup(server.shutdown)
-        cls.home = f"http://127.0.0.1:{server.server_port}/website/index.html"
-        cls.calculator = cls.home.replace("index.html", "calculator.html")
+        site = f"http://127.0.0.1:{server.server_port}{ProjectSiteHandler.project_prefix}"
+        cls.home = f"{site}/index.html"
+        cls.calculator = f"{site}/calculator.html"
         playwright = cls.enterClassContext(sync_playwright())
         cls.browser = playwright.chromium.launch()
         cls.addClassCleanup(cls.browser.close)
@@ -64,6 +76,10 @@ class TestCalculator(unittest.TestCase):
             with self.subTest(buttons=buttons):
                 self.press("AC (All clear)", *buttons, "Equals")
                 expect(self.display).to_have_text(result)
+
+    def test_large_result_retains_fractional_part(self):
+        self.press(*"999999999999999", "Decimal point", "5", "Add", "0", "Equals")
+        expect(self.display).to_have_text("999999999999999.5")
 
     def test_current_input_percentage_sign_and_delete(self):
         self.press("5", "0")

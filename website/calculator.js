@@ -57,7 +57,6 @@ function input(digit) {
 function editableDecimal(text) {
   const [coefficient, exponent] = text.split("e");
   if (exponent === undefined) return text;
-
   const sign = coefficient.startsWith("-") ? "-" : "";
   const [whole, fraction = ""] = coefficient.slice(sign.length).split(".");
   const digits = whole + fraction;
@@ -72,9 +71,14 @@ function setResult(value, editable = false) {
     error = "Number out of range";
     return;
   }
-  // Round the display to suppress common floating-point artifacts while keeping the operand precise.
-  const rounded = Number.isSafeInteger(value) ? value : Number(value.toPrecision(15));
-  const text = String(Number.isFinite(rounded) ? rounded : value);
+  // Allow at least 12 decimal places when rounding the display of large values.
+  const magnitude = Math.abs(value);
+  let precision = 15;
+  if (magnitude >= 1000) {
+    precision = Math.floor(Math.log10(magnitude)) + 13;
+  }
+  const rounded = Number.isInteger(value) ? value : Number(value.toPrecision(precision));
+  const text = String(rounded);
   entry = editable ? editableDecimal(text) : text;
   entryValue = value;
   replaceEntry = !editable;

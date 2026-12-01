@@ -41,6 +41,33 @@ class TestModernDesign(unittest.TestCase):
             self.assertTrue(overlap_x <= 0 or overlap_y <= 0, (first, second))
         return boxes
 
+    def assert_keypad_layout(self, page, display, buttons, width):
+        expect(buttons).to_have_count(20)
+        display_box, *keys = self.assert_layout(page, [display, *buttons.all()], width)
+        rows = [keys[start:start + 4] for start in range(0, len(keys), 4)]
+        columns = rows[0]
+
+        self.assertLess(display_box["y"] + display_box["height"], columns[0]["y"])
+        self.assertAlmostEqual(display_box["x"], columns[0]["x"], delta=1)
+        self.assertAlmostEqual(
+            display_box["x"] + display_box["width"],
+            columns[-1]["x"] + columns[-1]["width"],
+            delta=1,
+        )
+        for left, right in zip(columns, columns[1:]):
+            self.assertLess(left["x"] + left["width"], right["x"])
+        for upper, lower in zip(rows, rows[1:]):
+            self.assertLess(
+                max(key["y"] + key["height"] for key in upper),
+                min(key["y"] for key in lower),
+            )
+        for row in rows:
+            for key, column in zip(row, columns):
+                self.assertAlmostEqual(key["y"], row[0]["y"], delta=1)
+                self.assertAlmostEqual(key["height"], row[0]["height"], delta=1)
+                self.assertAlmostEqual(key["x"], column["x"], delta=1)
+                self.assertAlmostEqual(key["width"], columns[0]["width"], delta=1)
+
     def test_responsive_navigation_and_calculator(self):
         for width in (320, 1280):
             with self.subTest(width=width), self.browser.new_context(
@@ -75,13 +102,12 @@ class TestModernDesign(unittest.TestCase):
                 self.assert_layout(page, nav.get_by_role("link").all(), width)
 
                 buttons = page.get_by_role("button")
-                expect(buttons).to_have_count(20)
                 display = page.get_by_role("status", name="Calculator display")
-                self.assert_layout(page, [display, *buttons.all()], width)
+                self.assert_keypad_layout(page, display, buttons, width)
                 for name in ("8", "Divide", "0", "Equals"):
                     page.get_by_role("button", name=name, exact=True).click()
                 expect(display).to_have_text("Cannot divide by zero")
-                self.assert_layout(page, [display, *buttons.all()], width)
+                self.assert_keypad_layout(page, display, buttons, width)
                 for name in ("AC (All clear)", "6", "Multiply"):
                     page.get_by_role("button", name=name, exact=True).click()
                 multiply = page.get_by_role("button", name="Multiply", exact=True)

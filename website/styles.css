@@ -113,6 +113,21 @@ nav a[aria-current="page"], nav a:active {
   color: var(--purple);
 }
 
+nav a[aria-current="page"] {
+  box-shadow: inset 0 -2px var(--purple);
+}
+
+nav a[aria-current="page"]:hover {
+  background: var(--blue-soft);
+  color: var(--blue);
+}
+
+nav a[aria-current="page"]:active {
+  background: var(--purple);
+  color: var(--on-accent);
+  box-shadow: inset 0 -2px var(--on-accent);
+}
+
 :where(a, button):focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 3px;

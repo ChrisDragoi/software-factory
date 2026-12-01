@@ -18,6 +18,7 @@ from agents.utils.github_client import (
     GitHubResponseError,
     Issue,
     MAX_ARTIFACT_BYTES,
+    MAX_STEP_LOG_BYTES,
     PullRequest,
     PullRequestFile,
     PullRequestReview,
@@ -182,6 +183,20 @@ class GitHubClientTests(unittest.TestCase):
         with self.assertRaises(GitHubError):
             self._authenticated_client().download_artifact(101)
         self.assertEqual(self.open.call_count, 2)
+
+    def test_step_log_download_uses_scoped_api_and_never_authenticates_to_storage(self):
+        destination = "https://results.blob.core.windows.net/container/log?signature=synthetic"
+        self.open.side_effect = [self.artifact_redirect(destination), io.BytesIO(b"AssertionError: failure")]
+        self.assertEqual(self._authenticated_client().download_step_log(91, 4), b"AssertionError: failure")
+        api, storage = [call.args[1] for call in self.open.call_args_list]
+        self.assertEqual(api.full_url, f"{_API}/actions/jobs/91/steps/4/logs")
+        self.assertEqual(api.get_header("Authorization"), f"Bearer {_TOKEN}")
+        self.assertEqual(storage.header_items(), [("User-agent", "software-factory")])
+        self.open.side_effect = [
+            self.artifact_redirect(destination), io.BytesIO(b"x" * (MAX_STEP_LOG_BYTES + 1)),
+        ]
+        with self.assertRaises(GitHubResponseError):
+            self._authenticated_client().download_step_log(91, 4)
 
     def test_artifact_download_is_bounded_and_requires_authentication(self):
         with self.assertRaises(GitHubAuthenticationError):

@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -141,20 +142,26 @@ def _http_failure(error: HTTPError) -> GitHubError:
     return GitHubError(f"GitHub returned HTTP {status}", status)
 
 
+def _configured_repository() -> str:
+    repository = os.environ.get("GITHUB_REPOSITORY", "")
+    if not _REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
+        raise ValueError("GITHUB_REPOSITORY must be a valid owner/repository")
+    return repository
+
+
 class GitHubClient:
     """Return untrusted GitHub content as data. Writes require a configured token."""
 
-    def __init__(self, *, timeout: float = 15.0) -> None:
-        repository = os.environ.get("GITHUB_REPOSITORY", "")
-        if not _REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
-            raise ValueError("GITHUB_REPOSITORY must be a valid owner/repository")
+    def __init__(self, *, timeout: float = 15.0, token_provider: Callable[[], str] | None = None) -> None:
+        repository = _configured_repository()
         if type(timeout) not in (int, float) or not 0 < timeout or not math.isfinite(timeout):
             raise ValueError("GitHub timeout must be positive and finite")
-        token = os.environ.get("GITHUB_TOKEN", "").strip()
+        token = os.environ.get("GITHUB_TOKEN", "").strip() if token_provider is None else ""
         if token and not re.fullmatch(r"[!-~]+", token):
             raise GitHubAuthenticationError("Invalid GITHUB_TOKEN format")
         self._base_url = f"{_API}/repos/{repository}"
         self._token = token
+        self._token_provider = token_provider
         self._timeout = timeout
         self._opener = build_opener(_NoRedirects())
 
@@ -164,10 +171,15 @@ class GitHubClient:
             "X-GitHub-Api-Version": "2022-11-28",
             "User-Agent": "software-factory",
         }
-        if self._token:
-            headers["Authorization"] = f"Bearer {self._token}"
+        token = self._token
+        if self._token_provider is not None:
+            token = self._token_provider()
+            if not isinstance(token, str) or not re.fullmatch(r"[!-~]+", token):
+                raise GitHubAuthenticationError("The GitHub token provider returned an invalid token")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if payload is not None:
-            if not self._token:
+            if not token:
                 raise GitHubAuthenticationError("GITHUB_TOKEN is required for GitHub writes")
             headers["Content-Type"] = "application/json"
         request = Request(

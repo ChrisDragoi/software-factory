@@ -176,6 +176,7 @@ __pycache__/
 !.env.example
 auth.json
 .codex/
+*.pem
 
 # Local logs
 *.log

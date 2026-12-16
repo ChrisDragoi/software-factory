@@ -799,7 +799,12 @@ class RevisionTests(unittest.TestCase):
         original_assertion = "self.assertEqual(self.display(), 8)"
         for change in (
             {"path": _FEATURE["path"], "delete": True},
-            {"path": _FEATURE["path"], "content": self.feature_content},
+            {
+                "path": _FEATURE["path"],
+                "content": self.feature_content.replace(
+                    "self.display(), 8", "self.display(), 4"
+                ),
+            },
             self.repair(self.feature_content.replace(original_assertion, "pass")),
             self.repair(self.feature_content.replace("self.display()", "8")),
             self.repair(self.feature_content.replace("test_display", "test_replacement")),

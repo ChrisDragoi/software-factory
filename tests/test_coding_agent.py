@@ -952,7 +952,7 @@ class IsolationRegressionTests(unittest.TestCase):
                 "GITHUB_TOKEN": "synthetic-token", "CODEX_API_KEY": "synthetic-ai-key",
                 "CODEX_ACCESS_TOKEN": "synthetic-personal-token", "GIT_TRACE_CURL": "1",
             }),
-            patch("agents.coding_agent.subprocess.run") as launch,
+            patch("agents.utils.git_transport.subprocess.run") as launch,
         ):
             root = Path(directory)
             launch.return_value = subprocess.CompletedProcess([], 0, b"", b"")
@@ -983,7 +983,7 @@ class IsolationRegressionTests(unittest.TestCase):
         with (
             TemporaryDirectory() as directory,
             patch.dict(os.environ, {"GITHUB_TOKEN": "synthetic-token", "GITHUB_APP_PRIVATE_KEY_PATH": "mock-pem-path"}),
-            patch("agents.coding_agent.subprocess.run") as launch,
+            patch("agents.utils.git_transport.subprocess.run") as launch,
         ):
             root = Path(directory)
             launch.return_value = subprocess.CompletedProcess([], 0, b"", b"")

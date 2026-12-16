@@ -64,6 +64,7 @@ class ReviewStep(str, Enum):
     CODEX = "codex"
     OUTPUT = "output"
     VERIFY = "verify"
+    PROVENANCE = "provenance"
     CI_RECHECK = "ci_recheck"
     PUBLISH = "publish"
     COMPLETE = "complete"
@@ -116,7 +117,7 @@ class AuditLogger:
                 elif key == "revision_attempt_id":
                     valid = isinstance(value, str) and _THREAD_ID.fullmatch(value) is not None
                 else:
-                    valid = key in ("previous_commit_sha", "resulting_commit_sha") and (
+                    valid = key in ("previous_commit_sha", "resulting_commit_sha", "recovery_base_sha") and (
                         isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
                     )
                 if not valid:

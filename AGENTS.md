@@ -34,6 +34,10 @@ for developing and maintaining a static website.
 - Reviewers must check repair rationales against the issue and review whether
   repairs exercise real behavior and preserve coverage. Skips, disabled tests,
   mocked acceptance behavior and manipulation of CI results are forbidden.
+- Review the full PR for product policy and meaningful regression coverage.
+  Apply recovery-specific rules to verified recovery commit diffs using Git
+  history and the trusted orchestration audit. A provenance blocker stops
+  review publication.
 - Use exact dependency versions and maintain lockfiles.
 - Run required checks through CI. Coding and Review Agents must not execute
   generated test code in their workspaces. CI runs feature tests in isolation.

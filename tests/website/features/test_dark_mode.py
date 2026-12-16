@@ -1,3 +1,4 @@
+# CI repair: criterion: No visible theme flash occurs when loading a saved theme; rationale: Invoke the existing initialization probe so it records the first styled frame after reload and navigation instead of leaving the sample undefined and timing out.
 import functools
 import threading
 import unittest
@@ -48,7 +49,7 @@ class TestDarkMode(unittest.TestCase):
     def test_keyboard_selection_survives_reload_and_navigation_before_first_frame(self):
         for system_scheme, selected in (("light", "dark"), ("dark", "light")):
             with self.subTest(selected=selected), self.browser.new_context(color_scheme=system_scheme) as context:
-                context.add_init_script("""() => {
+                context.add_init_script("""(() => {
                     function sampleFrame() {
                         if (!document.body || getComputedStyle(document.body).display !== 'flex') {
                             requestAnimationFrame(sampleFrame);
@@ -57,7 +58,7 @@ class TestDarkMode(unittest.TestCase):
                         window.firstStyledScheme = getComputedStyle(document.documentElement).colorScheme;
                     }
                     requestAnimationFrame(sampleFrame);
-                }""")
+                })()""")
                 page = context.new_page()
                 home = f"{self.site}/index.html"
                 calculator = f"{self.site}/calculator.html"

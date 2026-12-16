@@ -161,13 +161,18 @@ the configured Review App is context when its commit is an ancestor of the
 current head. A current changes-requested review is unnecessary in this
 mode.
 
-Recovery can fix product behavior while keeping existing tests. For an
-incorrect generated test expectation, it can correct a literal at an
-assertion identified in the failed feature-test traceback. Removing tests,
-changing test actions, or editing protected files blocks recovery. Setup,
-security and infrastructure failures require human intervention. If CI
-is still running or the head or attempt changes, check the latest CI
-results before trying again.
+Recovery can fix the product or repair selectors, fixtures, setup, interactions,
+timing and assertions in feature modules introduced by the PR. The orchestrator
+fetches the target branch and protects feature paths present at the merge base
+or the current base tip. It also checks that a repair keeps existing test
+identities and permits additional discoverable regression tests.
+Start each changed test module with
+`# CI repair: criterion: <original issue criterion>; rationale: <reason for the change>`.
+The independent reviewer checks that rationale against the issue and the diff,
+including whether the tests exercise the real site and would fail if the
+acceptance behavior regressed. The orchestrator screens common bypasses and the
+isolated CI run executes the proposed tests. Protected changes and failures
+outside the website test steps require human intervention.
 
 A successful recovery adds one guarded fast-forward commit to the same PR.
 Wait for the new CI Gate and run the independent reviewer manually after

@@ -217,6 +217,8 @@ class ReviewAgentTests(unittest.TestCase):
         prompt = self.codex.call_args.args[0]
         self.assertIn(_FEATURE_FILE.filename, prompt)
         self.assertIn("trivial, or misleading coverage", prompt)
+        self.assertIn("assess the stated criterion and rationale", prompt)
+        self.assertIn("preserve regressions, and cannot bypass results", prompt)
         self.assertEqual(review.findings[0].file, _FEATURE_FILE.filename)
 
     def test_unavailable_or_partial_patch_is_rejected(self):

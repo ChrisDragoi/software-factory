@@ -6,7 +6,6 @@ import json
 import os
 import re
 import stat
-import subprocess
 import sys
 from contextlib import ExitStack
 from dataclasses import replace
@@ -18,6 +17,7 @@ from .utils.audit_logger import AgentIdentity, AuditAction, AuditLogger, CodingS
 from .utils.ci_evidence import CiEvidenceError
 from .utils.ci_recovery import failed_test_logs, protect_feature_tests, verify_failed_ci
 from .utils.codex_runner import CodexResult, parse_final_json, run_codex
+from .utils.git_transport import GitTransportError, run_git
 from .utils.github_client import GitHubClient, GitHubError, PullRequest, PullRequestReview
 from .utils.product_paths import FEATURES, PRODUCT_ROOTS, WEBSITE, is_feature_test, product_root, safe_component
 
@@ -26,11 +26,6 @@ _MAX_ISSUE = 2**63 - 1
 _REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}")
 _COMMIT = re.compile(r"[0-9a-f]{40}")
 _MAIN_REF = "refs/heads/main"
-_GIT_EXCLUDED_ENV = {
-    "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_ENTERPRISE_TOKEN",
-    "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "SSH_ASKPASS",
-    "GITHUB_APP_PRIVATE_KEY_PATH",
-}
 
 
 class CodingAgentError(RuntimeError):
@@ -46,43 +41,11 @@ def _git(root: Path, hooks: Path, *args: str, pre_push: bytes | None = None) -> 
             pre_push is not None and (args[0] != "push" or _file_bytes(hooks / "pre-push") != pre_push)
         ):
             raise CodingAgentError("Git hook isolation failed")
-        env = {
-            key: value for key, value in os.environ.items()
-            if not key.upper().startswith("GIT_") and key.upper() not in _GIT_EXCLUDED_ENV
-        }
-        env.update(GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="Never")
-        if args[0] in {"fetch", "push"}:
-            # Keep credentials scoped to this HTTPS destination and off argv and disk.
-            url = args[-2]
-            token = os.environ.get("GITHUB_TOKEN", "").strip()
-            if (token or args[0] == "push") and not re.fullmatch(r"[A-Za-z0-9_-]+", token):
-                raise CodingAgentError("A valid GITHUB_TOKEN is required for authenticated Git operations")
-            config = (
-                ("credential.helper", ""),
-                ("core.askPass", ""),
-                ("http.extraHeader", ""),
-                (f"http.{url}.extraHeader", ""),
-                (f"http.{url}.followRedirects", "false"),
-                (f"http.{url}.sslVerify", "true"),
-                ("protocol.allow", "never"),
-                ("protocol.https.allow", "always"),
-            )
-            if token:
-                auth = base64.b64encode(f"x-access-token:{token}".encode("ascii")).decode("ascii")
-                config += ((f"http.{url}.extraHeader", f"Authorization: Basic {auth}"),)
-            env["GIT_CONFIG_COUNT"] = str(len(config))
-            for index, (key, value) in enumerate(config):
-                env[f"GIT_CONFIG_KEY_{index}"] = key
-                env[f"GIT_CONFIG_VALUE_{index}"] = value
-        result = subprocess.run(
-            ["git", "--no-optional-locks", "-c", f"core.hooksPath={hooks}", "-c", "core.fsmonitor=false",
-             "-c", "commit.gpgSign=false", *args],
-            cwd=root, env=env, capture_output=True, check=True, shell=False, timeout=120,
-        )
-        return result.stdout.decode("utf-8")
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        pass
-    raise CodingAgentError("Git operation failed")
+        return run_git(root, hooks, *args)
+    except GitTransportError as error:
+        raise CodingAgentError(str(error)) from None
+    except OSError:
+        raise CodingAgentError("Git operation failed") from None
 
 
 def _kind(path: Path) -> os.stat_result:
@@ -423,6 +386,7 @@ def process_issue(
                     base_tip = _git(source, hooks, "rev-parse", "--verify", "FETCH_HEAD").strip()
                     if not _COMMIT.fullmatch(base_tip):
                         raise CodingAgentError("Could not verify the pull request base")
+                    revision["recovery_base_sha"] = base_tip
                     merge_base = _git(source, hooks, "merge-base", "--all", base_tip, pr.head_sha).strip()
                     if not _COMMIT.fullmatch(merge_base):
                         raise CodingAgentError("Could not determine a unique pull request merge base")

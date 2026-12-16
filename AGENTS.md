@@ -27,6 +27,13 @@ for developing and maintaining a static website.
   security settings, and dependency files are protected from product changes.
 - Reviewers must request changes for missing, trivial, or misleading tests.
   An empty feature suite cannot satisfy a product ticket's test requirement.
+- CI recovery may repair feature modules introduced by the PR, as determined by
+  the orchestrator's Git comparison with main, and add meaningful regressions.
+  Keep base feature files and existing test identities intact. Document the
+  original acceptance criterion and rationale in every repaired or added module.
+- Reviewers must check repair rationales against the issue and review whether
+  repairs exercise real behavior and preserve coverage. Skips, disabled tests,
+  mocked acceptance behavior and manipulation of CI results are forbidden.
 - Use exact dependency versions and maintain lockfiles.
 - Run required checks through CI. Coding and Review Agents must not execute
   generated test code in their workspaces. CI runs feature tests in isolation.

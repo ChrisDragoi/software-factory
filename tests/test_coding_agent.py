@@ -398,12 +398,23 @@ class RevisionTests(unittest.TestCase):
         ]
         self.audit = AuditLogger(self.root / "audit")
         self.feature_content = None
+        self.base_feature_entries = {}
         self.expected_paths = ["website/index.html", _FEATURE["path"]]
 
     def fake_git(self, root, hooks, *args, pre_push=None):
         command = args[0]
         if command == "symbolic-ref":
             return "refs/heads/main\n"
+        if command == "fetch":
+            self.fetched_base = args[-1] == "refs/heads/main"
+        if command == "rev-parse" and args[-1] == "FETCH_HEAD" and self.fetched_base:
+            return "e" * 40 + "\n"
+        if command == "merge-base" and args[1] == "--all":
+            self.assertEqual(args[2:], ("e" * 40, self.pr_sha))
+            return _SHA + "\n"
+        if command == "ls-tree":
+            self.assertEqual(args[1:4], ("-r", "--name-only", "-z"))
+            return self.base_feature_entries.get(args[4], "")
         if command == "rev-parse":
             return (_SHA if root == self.root else self.pr_sha) + "\n"
         if command == "checkout":
@@ -681,16 +692,54 @@ class RevisionTests(unittest.TestCase):
         )
         self.assertNotIn("expected 8", self.audit.path.read_text(encoding="utf-8"))
 
-    def test_ci_dry_run_can_correct_logged_literal_without_prior_review(self):
+    def repair(self, content, path=_FEATURE["path"]):
+        justification = "# CI repair: criterion: visible status; rationale: observe the real status after interaction"
+        return {"path": path, "content": f"{justification}\n{content}"}
+
+    def test_ci_dry_run_can_repair_setup_selector_interaction_and_assertion(self):
         self.configure_failed_ci()
         self.github.list_pull_request_reviews.return_value = []
         self.codex.side_effect = None
-        self.codex.return_value = _proposal([
-            {"path": _FEATURE["path"], "content": self.feature_content.replace("display(), 8", "display(), 4")},
-        ])
+        revised_test = (
+            "import unittest\nfrom playwright.sync_api import expect, sync_playwright\n\n"
+            "class Feature(unittest.TestCase):\n"
+            "    def setUp(self):\n"
+            "        playwright = self.enterContext(sync_playwright())\n"
+            "        self.page = playwright.chromium.launch().new_page()\n"
+            "        self.page.goto('http://127.0.0.1:8000')\n"
+            "    def test_display(self):\n"
+            "        self.page.get_by_role('button', name='Calculate').click()\n"
+            "        expect(self.page.get_by_role('status')).to_have_text('4', timeout=2000)\n"
+        )
+
+        def generate(prompt, **kwargs):
+            self.assertIn(f'"pr_introduced_feature_modules": ["{_FEATURE["path"]}"]', prompt)
+            return _proposal([
+                self.repair(revised_test),
+                self.repair(revised_test.replace("test_display", "test_clear_status"),
+                            "tests/website/features/test_issue_7_regression.py"),
+            ])
+
+        self.codex.side_effect = generate
         self.assertIsNone(self.revise(fix_ci=True, dry_run=True))
         self.assert_no_publication()
         self.assertEqual(self.final_audit()["status"], "validated")
+
+    def test_ci_recovery_can_retain_an_existing_browser_observation_probe(self):
+        self.configure_failed_ci()
+        assertion = "        self.assertEqual(self.display(), 8)"
+        probe = '        self.context.add_init_script("window.initialScheme = document.documentElement.style.colorScheme")'
+        self.feature_content = self.feature_content.replace(assertion, f"{probe}\n{assertion}")
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([self.repair(self.feature_content.replace("(), 8", "(), 4"))])
+        self.assertIsNone(self.revise(fix_ci=True, dry_run=True))
+        self.assertEqual(self.final_audit()["status"], "validated")
+
+        changed = self.feature_content.replace("document.documentElement.style.colorScheme", "'dark'")
+        self.codex.return_value = _proposal([self.repair(changed)])
+        with self.assertRaisesRegex(CodingAgentError, "may not add or rewrite browser initialization scripts"):
+            self.revise(fix_ci=True, dry_run=True)
+        self.assert_no_publication()
 
     def test_ci_recovery_rejects_stale_untrusted_or_unfinished_runs(self):
         self.configure_failed_ci()
@@ -733,9 +782,13 @@ class RevisionTests(unittest.TestCase):
         self.github.download_step_log.assert_not_called()
         step["conclusion"] = "success"
         self.codex.side_effect = None
-        self.codex.return_value = _proposal([{"path": "tests/website/test_browser.py", "content": "protected"}])
-        with self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
-            self.revise(fix_ci=True)
+        for path in (
+            "tests/website/test_browser.py", "tests/run_ci_suite.py", ".github/workflows/ci.yml",
+            "security/policy.md", "agents/coding_agent.py", "requirements-ci.txt",
+        ):
+            with self.subTest(path=path), self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
+                self.codex.return_value = _proposal([{"path": path, "content": "protected"}])
+                self.revise(fix_ci=True)
         self.codex.return_value = _proposal([], blocked="human_infrastructure_required")
         with self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
             self.revise(fix_ci=True)
@@ -743,16 +796,38 @@ class RevisionTests(unittest.TestCase):
 
     def test_ci_recovery_rejects_removing_disabling_or_replacing_assertions(self):
         self.configure_failed_ci()
+        original_assertion = "self.assertEqual(self.display(), 8)"
         for change in (
-            {"delete": True},
-            {"content": self.feature_content.replace("self.assertEqual(self.display(), 8)", "pass")},
-            {"content": self.feature_content.replace("self.display()", "8")},
-            {"content": self.feature_content.replace("    def test", "    @unittest.skip('skip')\n    def test")},
+            {"path": _FEATURE["path"], "delete": True},
+            {"path": _FEATURE["path"], "content": self.feature_content},
+            self.repair(self.feature_content.replace(original_assertion, "pass")),
+            self.repair(self.feature_content.replace("self.display()", "8")),
+            self.repair(self.feature_content.replace("test_display", "test_replacement")),
+            self.repair(self.feature_content + "\nclass Feature(unittest.TestCase):\n    pass\n"),
+            self.repair(self.feature_content.replace("    def test", "    @unittest.skip('skip')\n    def test")),
+            self.repair(self.feature_content.replace("    def test", "    @unittest.expectedFailure\n    def test")),
+            self.repair("from unittest.mock import patch\n" + self.feature_content),
+            self.repair(self.feature_content + "\ndef load_tests(*args):\n    return unittest.TestSuite()\n"),
+            self.repair(self.feature_content.replace(original_assertion, "return\n        " + original_assertion)),
+            self.repair(self.feature_content.replace(original_assertion, "self.page.set_content('<p>8</p>')\n"
+                                                     "        " + original_assertion)),
         ):
             with self.subTest(change=change), self.assertRaisesRegex(CodingAgentError, "Human infrastructure intervention"):
                 self.codex.side_effect = None
-                self.codex.return_value = _proposal([{"path": _FEATURE["path"], **change}])
+                self.codex.return_value = _proposal([change])
                 self.revise(fix_ci=True)
+        self.assert_no_publication()
+
+    def test_ci_recovery_protects_files_at_merge_base_and_base_tip(self):
+        self.configure_failed_ci()
+        self.codex.side_effect = None
+        self.codex.return_value = _proposal([self.repair(self.feature_content.replace("(), 8", "(), 4"))])
+        for commit in (_SHA, "e" * 40):
+            with self.subTest(commit=commit):
+                self.base_feature_entries = {commit: _FEATURE["path"] + "\0"}
+                with self.assertRaisesRegex(CodingAgentError, "cannot change base feature files"):
+                    self.revise(fix_ci=True)
+                self.assertIn('"pr_introduced_feature_modules": []', self.codex.call_args.args[0])
         self.assert_no_publication()
 
     def test_ci_recovery_rechecks_branch_and_latest_run_before_push(self):

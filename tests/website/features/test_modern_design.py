@@ -111,7 +111,7 @@ class TestModernDesign(unittest.TestCase):
                     self.assertGreater(contact["y"], about["y"])
                     self.assertEqual(contact["x"], about["x"])
                 else:
-                    self.assertEqual(contact["y"], about["y"])
+                    self.assertEqual(about["y"], contact["y"])
                     self.assertGreater(contact["x"], about["x"])
 
                 page.keyboard.press("Tab")
@@ -128,7 +128,7 @@ class TestModernDesign(unittest.TestCase):
                 expect(nav.get_by_role("link", name="Calculator")).to_have_attribute("aria-current", "page")
                 self.assert_layout(page, nav.get_by_role("link").all(), width)
 
-                buttons = page.get_by_role("button")
+                buttons = page.get_by_role("region", name="Calculator").get_by_role("button")
                 display = page.get_by_role("status", name="Calculator display")
                 self.assert_keypad_layout(page, display, buttons, width)
                 for name in ("8", "Divide", "0", "Equals"):
@@ -166,7 +166,7 @@ class TestModernDesign(unittest.TestCase):
             self.assertGreaterEqual((light + 0.05) / (dark + 0.05), 4.5, (foreground, background))
 
     def test_shared_surfaces_palette_and_contrast(self):
-        with self.browser.new_context(reduced_motion="reduce") as context:
+        with self.browser.new_context(reduced_motion="reduce", color_scheme="light") as context:
             page = context.new_page()
             page.goto(f"{self.site}/index.html")
             about = page.locator("#about")
@@ -212,7 +212,7 @@ class TestModernDesign(unittest.TestCase):
             self.assert_text_contrast(page.get_by_role("status", name="Calculator display"))
 
     def test_calculator_keyboard_focus_and_selected_operator_feedback(self):
-        with self.browser.new_context(reduced_motion="reduce") as context:
+        with self.browser.new_context(reduced_motion="reduce", color_scheme="light") as context:
             page = context.new_page()
             page.goto(f"{self.site}/calculator.html")
             nav = page.get_by_role("navigation", name="Main navigation")
@@ -220,6 +220,8 @@ class TestModernDesign(unittest.TestCase):
                 page.keyboard.press("Tab")
                 expect(nav.get_by_role("link", name=name, exact=True)).to_be_focused()
 
+            page.keyboard.press("Tab")
+            expect(nav.get_by_role("button", name="Switch to dark mode", exact=True)).to_be_focused()
             clear = page.get_by_role("button", name="AC (All clear)", exact=True)
             page.keyboard.press("Tab")
             expect(clear).to_be_focused()

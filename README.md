@@ -81,6 +81,36 @@ evidence for the current merge SHA. If a rerun does not publish an artifact
 for its current attempt, start a fresh PR-triggered run. Manual dispatch
 evidence does not apply to a PR review.
 
+### Review provenance
+
+The reviewer fetches GitHub's tested PR merge into a temporary bare repository
+and verifies the exact head, base and first-parent history. It reads the full
+PR patch from Git and checks its paths against GitHub's file listing. The review
+context includes the initial commit, upstream merges, and later revisions.
+Each CI recovery includes its exact parent-to-child patch. The reviewer
+applies product, acceptance and regression criteria to the complete patch,
+and the orchestrator revalidates the recovery rules on each recovery commit.
+
+The execution host's `audit/local/executions.jsonl` supplies revision mode.
+Git commit messages and PR descriptions are untrusted. Each first-parent
+revision after the initial commit needs a coherent published record, including
+the verified recovery stage and failed run reference for CI repairs. A failed
+or dry-run attempt cannot classify a commit. If a separate host runs review,
+transfer the complete, repository-specific audit from the trusted execution
+host and use `--provenance-audit <path>`. The local JSONL is unsigned and
+requires OS-level write protection and trusted custody. For unattended
+multi-host use, retain these records in storage controlled by the trusted
+orchestrator. Use **Contents: Read** for the Git fetch on private repositories.
+
+A provenance blocker is recorded separately from CI and review findings.
+Missing or contradictory published records, unavailable Git objects,
+unrecognized merges, and bounded review inputs stop the review. The workflow
+expects first-parent history to be retained. For old recovery records without
+a base tip, review protects paths found in the tested base's history. A newer
+same-named upstream test can therefore block verification of a legacy repair.
+Historical run identifiers come from the trusted coding audit, which records
+the failed CI evidence verification at recovery time.
+
 Both modes verify CI before invoking Codex and recheck it after the review.
 Dry-run writes a local audit record without exchanging an App token or
 publishing. The reviewer sends Codex only a validated CI summary and

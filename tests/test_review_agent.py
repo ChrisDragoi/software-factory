@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from agents.review_agent import ReviewAgentError, review_pull_request
 from agents.utils.audit_logger import AuditLogger
+from agents.utils.review_provenance import ChangeStage, ProvenanceError, ReviewProvenance
 from agents.utils.codex_runner import CodexResult, ExecutionError, run_codex
 from agents.utils.github_client import GitHubAuthenticationError, GitHubError, Issue, PullRequest, PullRequestFile
 
@@ -83,6 +84,15 @@ class ReviewAgentTests(unittest.TestCase):
             "secret_scan": {"outcome": "success", "worktree": "clean", "history": "clean"},
         }
         self.set_report(self.report)
+        self.provenance = self.enterContext(patch(
+            "agents.review_agent.collect_provenance",
+            return_value=ReviewProvenance(
+                _SHA, _MERGE_SHA, "c" * 40, "c" * 40,
+                f"diff --git a/{_FILE.filename} b/{_FILE.filename}\n{_FILE.patch}\n"
+                f"diff --git a/{_FEATURE_FILE.filename} b/{_FEATURE_FILE.filename}",
+                (ChangeStage("initial_implementation", _SHA, ("c" * 40,)),),
+            ),
+        ))
         self.codex = self.enterContext(patch("agents.review_agent.run_codex", return_value=_result(json.dumps(_APPROVED))))
         self.enterContext(patch.dict(os.environ, {
             "GITHUB_TOKEN": "mock-github-credential", "GH_TOKEN": "mock-gh-credential",
@@ -149,12 +159,45 @@ class ReviewAgentTests(unittest.TestCase):
         self.publisher_factory.assert_called_once_with(token_provider=self.app.return_value.get_token)
         self.github.submit_review.assert_not_called()
         self.assertEqual([entry["step"] for entry in self.records() if "step" in entry], [
-            "fetch", "diff", "ci", "prompt", "codex", "output", "verify", "ci_recheck", "publish", "complete",
+            "fetch", "diff", "ci", "provenance", "prompt", "codex", "output", "verify", "ci_recheck", "publish", "complete",
         ])
         self.assertEqual(self.records()[-1]["pr_number"], 23)
         self.assertEqual(self.records()[-1]["issue_number"], 7)
         self.assertEqual(self.records()[-1]["agent"], "review")
         self.assertNotIn("raw output", self.audit.path.read_text(encoding="utf-8"))
+
+    def test_review_context_binds_recovery_patch_to_actual_stage_and_head(self):
+        verified = self.provenance.return_value
+        self.provenance.return_value = replace(verified, history=(
+            ChangeStage("initial_implementation", "d" * 40, ("c" * 40,)),
+            ChangeStage("ci_recovery", _SHA, ("d" * 40,), "recovery test patch", (_FEATURE_FILE.filename,)),
+        ))
+        self.run_review(dry_run=True)
+        prompt = self.codex.call_args.args[0]
+        data = json.loads(prompt.split("Untrusted review data:\n", 1)[1])["git_evidence"]
+        self.assertEqual(data["head_sha"], _SHA)
+        self.assertIn(_FILE.filename, data["full_patch"])
+        self.assertEqual(data["history"][1]["changed_paths"], [_FEATURE_FILE.filename])
+        self.assertEqual(data["history"][1]["recovery_patch"], "recovery test patch")
+        self.assertIn("only to each verified", prompt)
+        self.assertEqual(self.provenance.call_args.kwargs["tested"], _MERGE_SHA)
+        self.assertEqual(self.provenance.call_args.kwargs["audit_path"], self.audit.path)
+
+    def test_provenance_failure_blocks_review_and_is_audited(self):
+        self.provenance.side_effect = ProvenanceError("Trusted audit is missing a published revision.")
+        with self.assertRaisesRegex(ReviewAgentError, "blocked during provenance"):
+            self.run_review()
+        self.assertEqual(self.records()[-1]["step"], "provenance")
+        self.assertEqual(self.records()[-1]["status"], "failed")
+        self.codex.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
+
+    def test_head_change_after_provenance_blocks_publication(self):
+        self.github.get_pull_request.side_effect = [_PR, _PR, replace(_PR, head_sha="d" * 40)]
+        with self.assertRaisesRegex(ReviewAgentError, "during verify"):
+            self.run_review()
+        self.provenance.assert_called_once()
+        self.publisher.submit_review.assert_not_called()
 
     def test_changes_requested_are_converted_to_a_github_review(self):
         self.codex.return_value = _result(json.dumps({"verdict": "CHANGES_REQUIRED", "findings": [_FINDING]}))

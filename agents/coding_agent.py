@@ -486,6 +486,9 @@ def process_issue(
                     "regression modules. Preserve existing test identities and coverage. Start each changed test "
                     "module with # CI repair: criterion: <original issue criterion>; rationale: <why the "
                     "repair or addition verifies that criterion>. Use one line of at most 500 characters. "
+                    "Existing literal zero-argument arrow-function add_init_script probes may only be "
+                    "wrapped as an immediately invoked expression, preserving the exact script text, "
+                    "receiver and argument style. Never add, remove or otherwise rewrite probes. "
                     "Use real site behavior. If recovery requires protected files, respond with "
                     '{"changes": [], "blocked": "human_infrastructure_required"}. '
                 )

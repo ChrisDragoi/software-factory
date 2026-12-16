@@ -11,6 +11,7 @@ from pathlib import Path
 from .ci_evidence import CiEvidenceError, ci_gate_job, latest_ci_run, read_ci_report, validate_report_identity
 from .github_client import GitHubClient, MAX_STEP_LOG_BYTES, PullRequest
 from .product_paths import FEATURES, is_feature_test, product_root
+import copy
 
 
 _FEATURE_STEP = "Run isolated feature tests"
@@ -198,10 +199,67 @@ def _test_body(test: ast.FunctionDef):
             yield node
             pending.extend(ast.iter_child_nodes(node))
 
+def _validate_init_scripts(tree: ast.Module, original: ast.Module) -> None:
+    old, new = _init_scripts(original), _init_scripts(tree)
+    removed, added = old - new, new - old
+
+    for node in ast.walk(original):
+        if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "add_init_script"
+        ):
+            continue
+
+        key = ast.dump(node)
+
+        if not removed[key]:
+            continue
+
+        candidate = copy.deepcopy(node)
+
+        if len(node.args) == 1 and not node.keywords:
+            source = node.args[0]
+        elif (
+                not node.args
+                and len(node.keywords) == 1
+                and node.keywords[0].arg == "script"
+        ):
+            source = node.keywords[0].value
+        else:
+            continue
+
+        if not (
+                isinstance(source, ast.Constant)
+                and isinstance(source.value, str)
+                and re.fullmatch(
+            r"\(\s*\)\s*=>\s*\{[\s\S]*\}",
+            source.value
+        )
+        ):
+            continue
+
+        invoked = ast.Constant(value=f"({source.value})()")
+
+        if node.args:
+            candidate.args[0] = invoked
+        else:
+            candidate.keywords[0].value = invoked
+
+        candidate_key = ast.dump(candidate)
+
+        if added[candidate_key]:
+            removed[key] -= 1
+            added[candidate_key] -= 1
+
+    if +removed or +added:
+        _reject(
+            "Feature repair may not add or rewrite "
+            "browser initialization scripts."
+        )
 
 def _validate_repair(tree: ast.Module, original: ast.Module) -> None:
-    if _init_scripts(tree) - _init_scripts(original):
-        _reject("Feature repair may not add or rewrite browser initialization scripts.")
+    _validate_init_scripts(tree, original)
     classes = [node.name for node in tree.body if isinstance(node, ast.ClassDef)]
     class_names = set(classes)
     if len(class_names) != len(classes):

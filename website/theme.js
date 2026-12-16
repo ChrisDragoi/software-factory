@@ -5,11 +5,14 @@
   const root = document.documentElement;
   const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
   let preference;
-  try {
-    const saved = localStorage.getItem(storageKey);
-    if (saved === "light" || saved === "dark") preference = saved;
-  } catch {
-    // The theme can still be changed for this page when storage is unavailable.
+
+  function readPreference() {
+    try {
+      const saved = localStorage.getItem(storageKey);
+      preference = saved === "light" || saved === "dark" ? saved : undefined;
+    } catch {
+      // Keep any in-memory selection when storage is unavailable.
+    }
   }
 
   function applyTheme() {
@@ -17,6 +20,7 @@
   }
 
   // Run in the head before the stylesheets and page content are parsed.
+  readPreference();
   applyTheme();
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -44,6 +48,14 @@
 
     systemDark.addEventListener("change", () => {
       if (preference) return;
+      applyTheme();
+      updateToggle();
+    });
+
+    window.addEventListener("pageshow", (event) => {
+      if (!event.persisted) return;
+      // Another page may have changed the preference while this one was cached.
+      readPreference();
       applyTheme();
       updateToggle();
     });

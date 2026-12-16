@@ -367,6 +367,72 @@ class CodingAgentTests(unittest.TestCase):
 
 
 class RevisionTests(unittest.TestCase):
+    def test_ci_recovery_can_invoke_existing_literal_browser_probe(self):
+        self.configure_failed_ci()
+
+        assertion = "        self.assertEqual(self.display(), 8)"
+        source = (
+            "() => { window.initialScheme = "
+            "getComputedStyle(document.documentElement).colorScheme; }"
+        )
+
+        for argument in ("", "script="):
+            with self.subTest(argument=argument):
+                probe = (
+                    f"        self.context.add_init_script("
+                    f"{argument}{source!r})"
+                )
+
+                previous = self.feature_content
+
+                self.feature_content = previous.replace(
+                    assertion, f"{probe}\n{assertion}"
+                )
+
+                self.codex.side_effect = None
+
+                invoked = self.feature_content.replace(
+                    repr(source), repr(f"({source})()")
+                )
+
+                self.codex.return_value = _proposal([
+                    self.repair(invoked)
+                ])
+
+                self.assertIsNone(
+                    self.revise(fix_ci=True, dry_run=True)
+                )
+
+                self.assert_no_publication()
+
+                for invalid in (
+                        invoked.replace(
+                            "getComputedStyle(document.documentElement).colorScheme",
+                            '"dark"'
+                        ),
+                        self.feature_content.replace(probe + "\n", ""),
+                        invoked.replace(
+                            "self.context.add_init_script",
+                            "self.page.add_init_script"
+                        ),
+                        self.feature_content.replace(
+                            probe, f"{probe}\n{probe}"
+                        ),
+                ):
+                    self.codex.return_value = _proposal([
+                        self.repair(invalid)
+                    ])
+
+                    with self.assertRaisesRegex(
+                            CodingAgentError,
+                            "may not add or rewrite browser initialization scripts"
+                    ):
+                        self.revise(fix_ci=True, dry_run=True)
+
+                    self.assert_no_publication()
+
+                self.feature_content = previous
+
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         (self.root / "agents/prompts").mkdir(parents=True)

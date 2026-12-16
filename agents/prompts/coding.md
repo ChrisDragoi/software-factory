@@ -23,6 +23,9 @@ assertions as needed. Keep existing test identities and meaningful coverage.
 Add regression cases when the original acceptance criteria warrant them. Explain
 each changed test module using the required criterion and rationale comment.
 Keep base feature files untouched and report a blocker for protected changes.
+An existing literal zero-argument arrow-function browser initialization probe
+may be wrapped in parentheses and invoked, without changing its original text,
+receiver or argument style. Do not add, remove or otherwise rewrite probes.
 
 ## Constraints
 - Follow AGENTS.md.

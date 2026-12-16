@@ -37,6 +37,9 @@ for developing and maintaining a static website.
 - Use exact dependency versions and maintain lockfiles.
 - Run required checks through CI. Coding and Review Agents must not execute
   generated test code in their workspaces. CI runs feature tests in isolation.
+- Existing literal zero-argument arrow-function browser initialization probes
+    may only be wrapped and invoked without altering their original text, receiver
+    or argument style; adding, removing or otherwise rewriting probes is forbidden.
 
 ## Pull requests
 Each pull request must include:

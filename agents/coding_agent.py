@@ -8,14 +8,20 @@ import re
 import stat
 import sys
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .utils.audit_logger import AgentIdentity, AuditAction, AuditLogger, CodingStep
+from .utils.audit_logger import AgentIdentity, AuditAction, AuditLogger, CodingStep, execution_metadata
+from .utils.contracts import (
+    AgentError, Candidate, Effect, Execution, Failure, FailureCode, InitialRequest, IssueIdentity,
+    ReviewFeedback, RevisionRequest, check_issue, check_request, classify,
+    digest, execution_failure, positive, valid_sha,
+)
 from .utils.ci_evidence import CiEvidenceError
-from .utils.ci_recovery import failed_test_logs, protect_feature_tests, verify_failed_ci
+from .utils.ci_recovery import FailedCI, failed_test_logs, protect_feature_tests, verify_failed_ci
 from .utils.codex_runner import CodexResult, parse_final_json, run_codex
 from .utils.git_transport import GitTransportError, run_git
 from .utils.github_client import GitHubClient, GitHubError, PullRequest, PullRequestReview
@@ -28,7 +34,7 @@ _COMMIT = re.compile(r"[0-9a-f]{40}")
 _MAIN_REF = "refs/heads/main"
 
 
-class CodingAgentError(RuntimeError):
+class CodingAgentError(AgentError):
     """A failure safe to report without including subprocess or issue content."""
 
 
@@ -43,9 +49,9 @@ def _git(root: Path, hooks: Path, *args: str, pre_push: bytes | None = None) -> 
             raise CodingAgentError("Git hook isolation failed")
         return run_git(root, hooks, *args)
     except GitTransportError as error:
-        raise CodingAgentError(str(error)) from None
+        raise CodingAgentError(str(error), FailureCode.INFRASTRUCTURE) from None
     except OSError:
-        raise CodingAgentError("Git operation failed") from None
+        raise CodingAgentError("Git operation failed", FailureCode.INFRASTRUCTURE) from None
 
 
 def _kind(path: Path) -> os.stat_result:
@@ -146,12 +152,12 @@ def _proposed_files(result: CodexResult, before: dict[Path, bytes], *, fix_ci: b
     if fix_ci and data == {"changes": [], "blocked": "human_infrastructure_required"}:
         raise CodingAgentError("Human infrastructure intervention is necessary.")
     if not isinstance(data, dict) or set(data) != {"changes"} or not isinstance(data["changes"], list):
-        raise CodingAgentError("Invalid file proposal")
+        raise CodingAgentError("Invalid file proposal", FailureCode.VALIDATION)
     after = before.copy()
     seen = set()
     for change in data["changes"]:
         if not isinstance(change, dict) or not isinstance(change.get("path"), str):
-            raise CodingAgentError("Invalid file change")
+            raise CodingAgentError("Invalid file change", FailureCode.VALIDATION)
         parts = change["path"].split("/")
         if product_root(change["path"]) is None:
             message = "Changes outside product paths are forbidden."
@@ -162,14 +168,14 @@ def _proposed_files(result: CodexResult, before: dict[Path, bytes], *, fix_ci: b
             _validate_name(part)
         path = Path(*parts)
         if path.as_posix().casefold() in seen:
-            raise CodingAgentError("Duplicate file change")
+            raise CodingAgentError("Duplicate file change", FailureCode.VALIDATION)
         seen.add(path.as_posix().casefold())
         if set(change) == {"path", "content"} and isinstance(change["content"], str):
             after[path] = change["content"].encode("utf-8")
         elif set(change) == {"path", "delete"} and change["delete"] is True and path in before:
             del after[path]
         else:
-            raise CodingAgentError("Invalid file change operation")
+            raise CodingAgentError("Invalid file change operation", FailureCode.VALIDATION)
     changed = {path.as_posix() for path in before.keys() | after.keys() if before.get(path) != after.get(path)}
     website_changed = any(product_root(path) == WEBSITE for path in changed)
     if website_changed and not fix_ci and not any(
@@ -203,22 +209,11 @@ def _clean(root: Path, hooks: Path) -> None:
         raise CodingAgentError("A clean Git working tree and product directories are required")
 
 
-def _revision_pr(github: GitHubClient, repository: str, issue: int, number: int) -> PullRequest:
+def _revision_pr(github: GitHubClient, issue: IssueIdentity, number: int) -> PullRequest:
     pr = github.get_pull_request(number)
-    if (
-        pr.number != number or pr.state != "open" or pr.base_branch != "main"
-        or not _COMMIT.fullmatch(pr.head_sha)
-        or type(pr.base_repository_id) is not int or pr.base_repository_id <= 0
-        or type(pr.head_repository_id) is not int or pr.head_repository_id != pr.base_repository_id
-        or (pr.base_repository or "").casefold() != repository.casefold()
-        or (pr.head_repository or "").casefold() != repository.casefold()
-    ):
-        raise CodingAgentError("Expected an open same-repository pull request targeting main")
-    if (
-        not re.fullmatch(rf"coding/issue-{issue}-[0-9a-f]{{32}}", pr.head_branch)
-        or (pr.body or "").split("\n", 1)[0].strip() != f"Closes #{issue}"
-    ):
-        raise CodingAgentError("The pull request is not associated with the assigned issue")
+    if pr.number != number:
+        raise CodingAgentError("Unexpected pull request number", FailureCode.STALE)
+    Candidate.from_pr(issue, pr)
     return pr
 
 
@@ -235,7 +230,7 @@ def _trusted_feedback(
     if review is None or review.state != "CHANGES_REQUESTED":
         if allow_previous:
             return None
-        raise CodingAgentError("No outstanding changes-requested review from the configured review bot")
+        raise CodingAgentError("No outstanding changes-requested review from the configured review bot", FailureCode.STALE)
     if type(review.id) is not int or not 0 < review.id <= _MAX_ISSUE:
         raise CodingAgentError("The trusted review has an invalid ID")
     if audit is not None:
@@ -243,7 +238,7 @@ def _trusted_feedback(
     if not (review.commit_sha and _COMMIT.fullmatch(review.commit_sha)) or (
         review.commit_sha != pr.head_sha and not allow_previous
     ):
-        raise CodingAgentError("The trusted review does not cover the current pull request head")
+        raise CodingAgentError("The trusted review does not cover the current pull request head", FailureCode.STALE)
     body = review.body or ""
     if (
         not 0 < len(body) <= 16_000
@@ -299,12 +294,72 @@ def _revision_push(checkout: Path, private: Path, url: str, ref: str, previous: 
         raise CodingAgentError("Revision push rejected. Check whether the remote branch changed before retrying.") from None
 
 
+class CodingOutcome(StrEnum):
+    PR_CREATED = "pr_created"
+    REVISION_PUSHED = "revision_pushed"
+    VALIDATED_ONLY = "validated_only"
+    NO_CHANGES = "no_changes"
+    BLOCKED = "blocked"
+
+
+@dataclass(frozen=True)
+class CodingResult:
+    attempt_id: str
+    issue: IssueIdentity | None
+    outcome: CodingOutcome = CodingOutcome.BLOCKED
+    effect: Effect = Effect.NONE
+    failure: Failure | None = None
+    execution: Execution | None = None
+    policy_digest: str | None = None
+    candidate: Candidate | None = None
+    authority: ReviewFeedback | FailedCI | None = None
+    branch: str | None = None
+    previous_sha: str | None = None
+    resulting_sha: str | None = None
+    confirmed_sha: str | None = None
+    pr_number: int | None = None
+    pull: PullRequest | None = field(default=None, repr=False)
+
+
+def run_coding(
+    request: InitialRequest | RevisionRequest, *, root: Path = _ROOT,
+    github: GitHubClient | None = None, audit: AuditLogger | None = None,
+) -> CodingResult:
+    """Run a bound request. Invalid caller arguments raise ValueError."""
+    if not isinstance(request, (InitialRequest, RevisionRequest)):
+        raise ValueError("Expected an initial or revision request")
+    check_request(request.attempt_id, request.dry_run)
+    if isinstance(request, InitialRequest):
+        if not valid_sha(request.base_sha):
+            raise ValueError("Expected an exact initial base SHA")
+        issue = request.issue
+        pr_number = None
+        recovery = False
+    else:
+        issue = request.candidate.issue
+        pr_number = request.candidate.pr_number
+        recovery = isinstance(request.authority, FailedCI)
+        if not recovery and not isinstance(request.authority, ReviewFeedback):
+            raise ValueError("Expected trusted review feedback or verified failed CI")
+        if not valid_sha(request.candidate.base_sha):
+            raise ValueError("Expected an exact revision base SHA")
+    return _run_coding(issue.number, dry_run=request.dry_run, revise_pr=pr_number, fix_ci=recovery,
+                       root=root, github=github, audit=audit, request=request)
+
+
 def process_issue(
     issue_number: int, *, dry_run: bool = False, revise_pr: int | None = None, fix_ci: bool = False,
-    root: Path = _ROOT,
-    github: GitHubClient | None = None, audit: AuditLogger | None = None,
+    root: Path = _ROOT, github: GitHubClient | None = None, audit: AuditLogger | None = None,
 ) -> PullRequest | None:
-    """Run the workflow. Dry-run performs reads, Codex execution, validation and audit only."""
+    """Compatibility adapter for manual use."""
+    return _run_coding(issue_number, dry_run=dry_run, revise_pr=revise_pr, fix_ci=fix_ci,
+                       root=root, github=github, audit=audit, request=None).pull
+
+
+def _run_coding(
+    issue_number: int, *, dry_run: bool, revise_pr: int | None, fix_ci: bool, root: Path,
+    github: GitHubClient | None, audit: AuditLogger | None, request: InitialRequest | RevisionRequest | None,
+) -> CodingResult:
     if type(issue_number) is not int or not 0 < issue_number <= _MAX_ISSUE:
         raise CodingAgentError("Expected a positive GitHub issue number")
     if revise_pr is not None and (type(revise_pr) is not int or not 0 < revise_pr <= _MAX_ISSUE):
@@ -314,7 +369,16 @@ def process_issue(
     root = root.resolve()
     audit = audit if audit is not None else AuditLogger(root / "audit" / "local")
     step = CodingStep.PREFLIGHT
-    revision = {"pr_number": revise_pr, "revision_attempt_id": str(uuid4())} if revise_pr is not None else None
+    attempt = request.attempt_id if request is not None else uuid4()
+    expected = request.candidate if isinstance(request, RevisionRequest) else None
+    identity = expected.issue if expected else request.issue if request else None
+    state = CodingResult(
+        str(attempt), identity, candidate=expected, pr_number=revise_pr,
+        authority=request.authority if isinstance(request, RevisionRequest) else None,
+        branch=expected.branch if expected else None,
+        previous_sha=expected.head_sha if expected else request.base_sha if request else None,
+    )
+    revision = {"pr_number": revise_pr, "revision_attempt_id": str(attempt)} if revise_pr is not None else None
     action = AuditAction.REVISE_PULL_REQUEST if revision is not None else AuditAction.IMPLEMENT_ISSUE
 
     def record(outcome: str) -> None:
@@ -342,6 +406,19 @@ def process_issue(
             issue = github.get_issue(issue_number)
             if issue.number != issue_number or issue.state != "open":
                 raise CodingAgentError("The assigned GitHub issue must exist and be open")
+            repository = os.environ.get("GITHUB_REPOSITORY", "")
+            if not _REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
+                raise CodingAgentError("A valid GITHUB_REPOSITORY is required")
+            if github.repository.casefold() != repository.casefold():
+                raise CodingAgentError("GitHub repository does not match the configured destination")
+            identity = IssueIdentity.from_issue(repository, github.get_repository_id(), issue)
+            if request is not None and state.issue != identity:
+                raise CodingAgentError("Assigned issue identity changed", FailureCode.STALE)
+            if isinstance(request, InitialRequest) and (
+                head != request.base_sha or github.get_branch_sha("main") != head
+            ):
+                raise CodingAgentError("Initial base changed", FailureCode.STALE)
+            state = replace(state, issue=identity)
             record("succeeded")
 
             source = root
@@ -349,16 +426,22 @@ def process_issue(
             failure = None
             if revise_pr is not None:
                 step = CodingStep.FEEDBACK
-                repository = os.environ.get("GITHUB_REPOSITORY", "")
-                if not _REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
-                    raise CodingAgentError("A valid GITHUB_REPOSITORY is required for revisions")
                 bot_id = os.environ.get("GITHUB_REVIEW_BOT_ID", "")
                 if not re.fullmatch(r"[1-9][0-9]{0,18}", bot_id) or int(bot_id) > _MAX_ISSUE:
                     raise CodingAgentError("Set GITHUB_REVIEW_BOT_ID to the trusted review App bot account ID")
                 reviewer_id = int(bot_id)
-                pr = _revision_pr(github, repository, issue_number, revise_pr)
+                pr = _revision_pr(github, identity, revise_pr)
+                candidate = Candidate.from_pr(identity, pr)
+                if expected is not None and candidate != expected:
+                    raise CodingAgentError("Revision candidate changed", FailureCode.STALE)
+                state = replace(state, candidate=candidate, branch=pr.head_branch, previous_sha=pr.head_sha)
                 revision["previous_commit_sha"] = pr.head_sha
                 feedback = _trusted_feedback(github, pr, reviewer_id, allow_previous=fix_ci, audit=revision)
+                if not fix_ci:
+                    authority = ReviewFeedback(feedback.id, reviewer_id, digest(feedback.body))
+                    if request is not None and request.authority != authority:
+                        raise CodingAgentError("Trusted review feedback changed", FailureCode.STALE)
+                    state = replace(state, authority=authority)
                 _check_revision_files(github, revise_pr)
                 record("succeeded")
                 if fix_ci:
@@ -368,6 +451,9 @@ def process_issue(
                         failure = verify_failed_ci(github, pr, ci_audit)
                     finally:
                         revision.update({key: ci_audit[key] for key in ("run_id", "run_attempt") if key in ci_audit})
+                    if request is not None and request.authority != failure:
+                        raise CodingAgentError("CI failure changed", FailureCode.STALE)
+                    state = replace(state, authority=failure)
                     diagnostics = failed_test_logs(github, failure)
                     record("succeeded")
 
@@ -380,13 +466,15 @@ def process_issue(
                 _git(source, hooks, "init", "--quiet", "--template=")
                 _git(source, hooks, "fetch", "--no-tags", "--no-recurse-submodules", url, ref)
                 if _git(source, hooks, "rev-parse", "--verify", "FETCH_HEAD").strip() != pr.head_sha:
-                    raise CodingAgentError("The remote pull request branch changed before checkout")
+                    raise CodingAgentError("The remote pull request branch changed before checkout", FailureCode.STALE)
                 if fix_ci:
                     _git(source, hooks, "fetch", "--no-tags", "--no-recurse-submodules", url, _MAIN_REF)
                     base_tip = _git(source, hooks, "rev-parse", "--verify", "FETCH_HEAD").strip()
                     if not _COMMIT.fullmatch(base_tip):
                         raise CodingAgentError("Could not verify the pull request base")
                     revision["recovery_base_sha"] = base_tip
+                    if pr.base_sha is not None and base_tip != pr.base_sha:
+                        raise CodingAgentError("Recovery base changed", FailureCode.STALE)
                     merge_base = _git(source, hooks, "merge-base", "--all", base_tip, pr.head_sha).strip()
                     if not _COMMIT.fullmatch(merge_base):
                         raise CodingAgentError("Could not determine a unique pull request merge base")
@@ -414,6 +502,7 @@ def process_issue(
             step = CodingStep.WORKSPACE
             instructions = _file_bytes(root / "AGENTS.md")
             coding_prompt = _file_bytes(root / "agents" / "prompts" / "coding.md").decode("utf-8")
+            state = replace(state, policy_digest=digest(json.dumps([coding_prompt, instructions.decode("utf-8")])))
             before = _snapshot_products(source)
             context = {
                 "number": issue.number,
@@ -480,12 +569,14 @@ def process_issue(
 
             step = CodingStep.CODEX
             result = run_codex(prompt, cwd=workspace, sandbox="read-only")
+            state = replace(state, execution=execution_metadata(result))
             audit.record_execution(
+                execution_id=state.execution.execution_id, attempt_id=state.attempt_id,
                 agent=AgentIdentity.CODING, issue_number=issue_number, action=action,
                 result=result,
             )
             if not result.succeeded:
-                raise CodingAgentError("Codex execution failed")
+                raise CodingAgentError("Codex execution failed", execution_failure(result))
             record("succeeded")
 
             step = CodingStep.VALIDATION
@@ -506,17 +597,17 @@ def process_issue(
             if before == after:
                 step = CodingStep.COMPLETE
                 record("no_changes")
-                return None
+                return replace(state, outcome=CodingOutcome.NO_CHANGES)
             if dry_run:
                 step = CodingStep.COMPLETE
                 record("validated")
-                return None
+                return replace(state, outcome=CodingOutcome.VALIDATED_ONLY)
 
             if revise_pr is not None:
                 step = CodingStep.COMMIT
                 _clean(source, hooks)
                 if _git(source, hooks, "rev-parse", "--verify", "HEAD").strip() != pr.head_sha:
-                    raise CodingAgentError("The detached revision checkout changed during Codex execution")
+                    raise CodingAgentError("The detached revision checkout changed during Codex execution", FailureCode.STALE)
                 _stage_changes(source, hooks, before, after)
                 for key in ("user.name", "user.email"):
                     value = _git(root, hooks, "config", "--get", key).rstrip("\r\n")
@@ -527,31 +618,34 @@ def process_issue(
                 parents = _git(source, hooks, "rev-list", "--parents", "-n", "1", "HEAD").split()
                 if len(parents) != 2 or not _COMMIT.fullmatch(parents[0]) or parents[1] != pr.head_sha:
                     raise CodingAgentError("The revision commit is not a direct descendant of the reviewed head")
+                state = replace(state, resulting_sha=parents[0], effect=Effect.LOCAL_ONLY)
                 revision["resulting_commit_sha"] = parents[0]
                 record("succeeded")
 
                 step = CodingStep.PUSH
-                latest = _revision_pr(github, repository, issue_number, revise_pr)
-                if (
-                    latest.head_sha != pr.head_sha or latest.head_branch != pr.head_branch
-                    or latest.head_repository_id != pr.head_repository_id
-                ):
-                    raise CodingAgentError("The pull request head changed while revising. Run a fresh review.")
+                latest = _revision_pr(github, identity, revise_pr)
+                if Candidate.from_pr(identity, latest) != candidate:
+                    raise CodingAgentError("The pull request head changed while revising. Run a fresh review.", FailureCode.STALE)
+                check_issue(github, identity)
                 if failure is not None:
                     if verify_failed_ci(github, latest, {}) != failure:
-                        raise CodingAgentError("CI failure changed while revising. Retry with the latest run.")
+                        raise CodingAgentError("CI failure changed while revising. Retry with the latest run.", FailureCode.STALE)
                 elif _trusted_feedback(github, latest, reviewer_id) != feedback:
-                    raise CodingAgentError("Trusted review feedback changed while revising. Retry with current feedback.")
+                    raise CodingAgentError("Trusted review feedback changed while revising. Retry with current feedback.", FailureCode.STALE)
+                state = replace(state, effect=Effect.REMOTE_UNKNOWN)
                 _revision_push(source, private, url, ref, pr.head_sha, parents[0])
                 record("succeeded")
+                confirmed = _revision_pr(github, identity, revise_pr)
+                if (confirmed.head_branch != pr.head_branch or confirmed.head_sha != parents[0]
+                        or confirmed.base_sha != pr.base_sha):
+                    raise CodingAgentError("Unable to confirm the revision on the remote PR")
+                state = replace(state, effect=Effect.REMOTE_CONFIRMED, confirmed_sha=confirmed.head_sha,
+                                pull=confirmed, outcome=CodingOutcome.REVISION_PUSHED)
                 step = CodingStep.COMPLETE
                 record("succeeded")
-                return replace(latest, head_sha=parents[0], merge_commit_sha=None)
+                return state
 
             step = CodingStep.BRANCH
-            repository = os.environ.get("GITHUB_REPOSITORY", "")
-            if not _REPOSITORY.fullmatch(repository) or repository.split("/")[1] in {".", ".."}:
-                raise CodingAgentError("A valid GITHUB_REPOSITORY is required for publishing")
             if not os.environ.get("GITHUB_TOKEN", "").strip():
                 raise CodingAgentError("GITHUB_TOKEN is required for publishing")
             _clean(root, hooks)
@@ -559,10 +653,11 @@ def process_issue(
                 _git(root, hooks, "rev-parse", "--verify", "HEAD").strip() != head
                 or _git(root, hooks, "symbolic-ref", "HEAD").strip() != _MAIN_REF
             ):
-                raise CodingAgentError("The base commit changed while Codex was running")
+                raise CodingAgentError("The base commit changed while Codex was running", FailureCode.STALE)
             # Each attempt has its own ref, so older local and remote issue branches
             # remain available even when a previous run stopped after pushing.
-            branch = f"coding/issue-{issue_number}-{uuid4().hex}"
+            branch = f"coding/issue-{issue_number}-{attempt.hex}"
+            state = replace(state, branch=branch, previous_sha=head, effect=Effect.LOCAL_ONLY)
             checkout = private / "checkout"
             _git(root, hooks, "worktree", "add", "-b", branch, str(checkout), head)
             try:
@@ -570,15 +665,28 @@ def process_issue(
                 step = CodingStep.COMMIT
                 _stage_changes(checkout, hooks, before, after)
                 _git(checkout, hooks, "commit", "-m", f"Implement website issue #{issue_number}")
+                parents = _git(checkout, hooks, "rev-list", "--parents", "-n", "1", "HEAD").split()
+                if len(parents) != 2 or not valid_sha(parents[0]) or parents[1] != head:
+                    raise CodingAgentError("Initial commit does not match the expected base")
+                state = replace(state, resulting_sha=parents[0])
                 record("succeeded")
 
                 step = CodingStep.PUSH
+                check_issue(github, identity)
+                if request is not None and github.get_branch_sha("main") != head:
+                    raise CodingAgentError("Initial base changed", FailureCode.STALE)
                 ref = f"refs/heads/{branch}"
+                state = replace(state, effect=Effect.REMOTE_UNKNOWN)
                 _git(checkout, hooks, "push", "--no-follow-tags", "--recurse-submodules=no",
                      f"https://github.com/{repository}.git", f"HEAD:{ref}")
                 record("succeeded")
 
+                if github.get_branch_sha(branch) != parents[0]:
+                    raise CodingAgentError("Unable to confirm the pushed branch")
+                state = replace(state, effect=Effect.REMOTE_CONFIRMED, confirmed_sha=parents[0])
                 step = CodingStep.PULL_REQUEST
+                check_issue(github, identity)
+                state = replace(state, effect=Effect.REMOTE_UNKNOWN)
                 pull = github.create_pull_request(
                     f"Implement website issue #{issue_number}",
                     f"Closes #{issue_number}\n\n"
@@ -587,6 +695,18 @@ def process_issue(
                     "## Known limitations\nGenerated site behavior requires independent checks.",
                     branch, "main",
                 )
+                if not positive(pull.number):
+                    raise CodingAgentError("Invalid pull request receipt")
+                state = replace(state, pr_number=pull.number)
+                if (Candidate.from_pr(identity, pull).branch != branch or pull.head_sha != parents[0]
+                        or (request is not None and pull.base_sha != head)):
+                    raise CodingAgentError("Unexpected pull request receipt")
+                confirmed = _revision_pr(github, identity, pull.number)
+                if (confirmed.head_branch != branch or confirmed.head_sha != parents[0]
+                        or (request is not None and confirmed.base_sha != head)):
+                    raise CodingAgentError("Unable to confirm the created pull request")
+                state = replace(state, effect=Effect.REMOTE_CONFIRMED, pull=confirmed,
+                                candidate=Candidate.from_pr(identity, confirmed), outcome=CodingOutcome.PR_CREATED)
                 record("succeeded")
             finally:
                 failed = sys.exc_info()[0] is not None
@@ -603,13 +723,20 @@ def process_issue(
 
             step = CodingStep.COMPLETE
             record("succeeded")
-            return pull
-    except (CodingAgentError, CiEvidenceError, GitHubError, ValueError, OSError, RecursionError) as error:
+            return state
+    except (AgentError, CiEvidenceError, GitHubError, ValueError, OSError, RecursionError) as error:
+        code = classify(error, state.effect, FailureCode.VALIDATION)
+        if step == CodingStep.CLEANUP:
+            code = FailureCode.INFRASTRUCTURE
         try:
             record("failed")
         except OSError:
+            if request is not None:
+                return replace(state, failure=Failure(FailureCode.AUDIT, step.value))
             raise CodingAgentError(f"Coding Agent failed during {step.value}; audit log unavailable") from None
-        if revision is not None and isinstance(error, (CodingAgentError, CiEvidenceError)):
+        if request is not None:
+            return replace(state, failure=Failure(code, step.value))
+        if revision is not None and isinstance(error, (AgentError, CiEvidenceError)):
             raise CodingAgentError(f"Coding Agent revision failed during {step.value}. {error}") from None
         raise CodingAgentError(f"Coding Agent failed during {step.value}") from None
 

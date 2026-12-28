@@ -59,6 +59,19 @@ class GitHubClientTests(unittest.TestCase):
         with patch.dict(os.environ, {"GITHUB_TOKEN": _TOKEN}):
             return GitHubClient()
 
+    def test_repository_branch_and_base_identity(self):
+        self.open.side_effect = [
+            _response({"id": 10, "full_name": "example/software-factory"}),
+            _response({"ref": "refs/heads/main", "object": {"type": "commit", "sha": _SHA}}),
+            _response(dict(_PR, base={"ref": "main", "sha": _SHA})),
+            _response({"ref": "refs/heads/other", "object": {"type": "commit", "sha": _SHA}}),
+        ]
+        self.assertEqual(self.client.get_repository_id(), 10)
+        self.assertEqual(self.client.get_branch_sha("main"), _SHA)
+        self.assertEqual(self.client.get_pull_request(8).base_sha, _SHA)
+        with self.assertRaises(GitHubResponseError):
+            self.client.get_branch_sha("main")
+
     def test_get_issue_without_credentials(self):
         self.open.return_value = _response(_ISSUE)
         self.assertEqual(

@@ -59,6 +59,18 @@ class GitHubAppAuthTests(unittest.TestCase):
         self.clock = self.enterContext(patch("agents.utils.github_app_auth._utc_now", return_value=_NOW))
         self.auth = GitHubAppAuth()
 
+    def test_bot_resolution_uses_app_identity_without_forwarding_credentials(self):
+        self.open.side_effect = [
+            _response({"id": 123, "slug": "factory-review"}),
+            _response({"id": 17, "login": "factory-review[bot]", "type": "Bot"}),
+        ]
+        self.assertEqual(self.auth.resolve_bot_id(), 17)
+        app, user = [call.args[1] for call in self.open.call_args_list]
+        self.assertEqual(app.full_url, "https://api.github.com/app")
+        self.assertTrue(app.get_header("Authorization").startswith("Bearer "))
+        self.assertEqual(user.full_url, "https://api.github.com/users/factory-review%5Bbot%5D")
+        self.assertIsNone(user.get_header("Authorization"))
+
     def test_signed_jwt_and_scoped_exchange(self):
         self.open.return_value = _response({
             "token": _TOKEN, "expires_at": (_NOW + timedelta(hours=1)).isoformat(),

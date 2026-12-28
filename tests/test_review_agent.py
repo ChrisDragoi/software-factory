@@ -12,16 +12,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from agents.review_agent import ReviewAgentError, review_pull_request
+from agents.review_agent import ReviewAgentError, ReviewOutcome, review_pull_request, run_review
+from agents.utils.contracts import Candidate, Effect, FailureCode, IssueIdentity, ReviewRequest
 from agents.utils.audit_logger import AuditLogger
 from agents.utils.review_provenance import ChangeStage, ProvenanceError, ReviewProvenance
 from agents.utils.codex_runner import CodexResult, ExecutionError, run_codex
-from agents.utils.github_client import GitHubAuthenticationError, GitHubError, Issue, PullRequest, PullRequestFile
+from agents.utils.github_client import GitHubAuthenticationError, GitHubError, Issue, PullRequest, PullRequestFile, PullRequestReview
 
 _SHA = "a" * 40
 _MERGE_SHA = "b" * 40
-_PR = PullRequest(23, "Untrusted PR title", "Untrusted PR body", "open", "coding/issue-7", "main",
-                  _SHA, _MERGE_SHA, 10, 10)
+_PR = PullRequest(23, "Untrusted PR title", "Closes #7\nUntrusted PR body", "open",
+                  "coding/issue-7-" + "0" * 32, "main", _SHA, _MERGE_SHA, 10, 10,
+                  "example/software-factory", "example/software-factory", "c" * 40)
 _CI_PATH = ".github/workflows/ci.yml"
 _ISSUE = Issue(7, "Untrusted issue title", "Acceptance criteria: display the title", "open", ())
 _FILE = PullRequestFile("website/index.html", "modified", 1, 1, 2, "@@ -1 +1 @@\n-old\n+new", None)
@@ -58,6 +60,16 @@ class ReviewAgentTests(unittest.TestCase):
         self.github.get_pull_request_files.return_value = [_FILE, _FEATURE_FILE]
         self.github.repository = "example/software-factory"
         self.github.get_workflow.return_value = {"id": 31, "path": _CI_PATH, "state": "active"}
+        self.publisher.repository = self.github.repository
+        self.app.return_value.resolve_bot_id.return_value = 17
+
+        def submit(number, event, body, sha):
+            state = "APPROVED" if event == "APPROVE" else "CHANGES_REQUESTED"
+            receipt = PullRequestReview(42, state, sha, body, 17, "Bot")
+            self.github.list_pull_request_reviews.return_value = [receipt]
+            return receipt
+
+        self.publisher.submit_review.side_effect = submit
         self.ci_run = {
             "id": 81, "run_number": 19, "run_attempt": 2, "workflow_id": 31, "event": "pull_request",
             "path": _CI_PATH, "head_sha": _SHA, "status": "completed", "conclusion": "success",
@@ -95,7 +107,7 @@ class ReviewAgentTests(unittest.TestCase):
         ))
         self.codex = self.enterContext(patch("agents.review_agent.run_codex", return_value=_result(json.dumps(_APPROVED))))
         self.enterContext(patch.dict(os.environ, {
-            "GITHUB_TOKEN": "mock-github-credential", "GH_TOKEN": "mock-gh-credential",
+            "GITHUB_REVIEW_BOT_ID": "", "GITHUB_TOKEN": "mock-github-credential", "GH_TOKEN": "mock-gh-credential",
             "CODEX_API_KEY": "mock-codex-api-key", "CODEX_ACCESS_TOKEN": "mock-ambient-login",
             "OPENAI_API_KEY": "mock-ambient-api-key", "CODEX_HOME": "mock-personal-directory",
         }))
@@ -132,12 +144,95 @@ class ReviewAgentTests(unittest.TestCase):
     def records(self):
         return [json.loads(line) for line in self.audit.path.read_text(encoding="utf-8").splitlines()]
 
+    def run_bound(self, *, dry_run=False):
+        identity = IssueIdentity.from_issue(self.github.repository, 10, _ISSUE)
+        request = ReviewRequest(Candidate.from_pr(identity, _PR), 17, dry_run=dry_run)
+        return run_review(request, github=self.github, root=self.root, audit=self.audit)
+
+    def test_manual_cli_forwards_provenance_and_dry_run(self):
+        from agents.review_agent import main
+
+        with patch("agents.review_agent.review_pull_request") as review, patch("builtins.print"):
+            self.assertEqual(main(["23", "7", "--dry-run", "--provenance-audit", "trusted.jsonl"]), 0)
+            review.assert_called_once_with(23, 7, dry_run=True, provenance_audit=Path("trusted.jsonl"))
+            review.side_effect = ReviewAgentError("blocked")
+            self.assertEqual(main(["23", "7"]), 1)
+
+    def test_bound_review_receipt_and_dry_run(self):
+        dry = self.run_bound(dry_run=True)
+        self.assertEqual(dry.outcome, ReviewOutcome.VALIDATED_ONLY)
+        self.assertEqual(dry.review.verdict, "APPROVED")
+        self.assertIsNone(dry.receipt)
+        self.assertEqual(dry.effect, Effect.NONE)
+        self.publisher.submit_review.assert_not_called()
+        result = self.run_bound()
+        self.assertEqual(result.outcome, ReviewOutcome.APPROVED)
+        self.assertEqual(result.effect, Effect.REMOTE_CONFIRMED)
+        self.assertEqual(result.receipt, result.confirmed_review)
+        self.assertEqual(result.evidence.tested_sha, _MERGE_SHA)
+        self.assertEqual(result.receipt.reviewer_id, 17)
+        event = next(e for e in self.records() if e.get("step") == "publish")
+        self.assertEqual((event["review_id"], event["verdict"]), (42, "APPROVED"))
+
+    def test_bound_rejects_stale_evidence_and_provenance_failure(self):
+        dry = self.run_bound(dry_run=True)
+        request = ReviewRequest(dry.candidate, 17, replace(dry.evidence, run_attempt=3))
+        self.codex.reset_mock()
+        result = run_review(request, github=self.github, root=self.root, audit=self.audit)
+        self.assertEqual(result.failure.code, FailureCode.STALE)
+        self.provenance.side_effect = ProvenanceError("Missing trusted revision")
+        self.assertEqual(self.run_bound().failure.code, FailureCode.PROVENANCE)
+        self.codex.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
+
+    def test_bound_changes_requested(self):
+        self.codex.return_value = _result(json.dumps({"verdict": "CHANGES_REQUIRED", "findings": [_FINDING]}))
+        result = self.run_bound()
+        self.assertEqual(result.outcome, ReviewOutcome.CHANGES_REQUESTED)
+        self.assertEqual(result.confirmed_review.state, "CHANGES_REQUESTED")
+
+    def test_wrong_issue_or_repository_blocks_review(self):
+        for changed in ({"body": "Closes #8"}, {"head_branch": _PR.head_branch.replace("issue-7", "issue-8")},
+                        {"head_repository_id": 11}, {"head_repository": "fork/site"}):
+            with self.subTest(changed=changed):
+                self.github.get_pull_request.return_value = replace(_PR, **changed)
+                self.assertEqual(self.run_bound().outcome, ReviewOutcome.BLOCKED)
+        self.codex.assert_not_called()
+        self.publisher.submit_review.assert_not_called()
+
+    def test_unconfirmed_review_never_returns_approval(self):
+        submit = self.publisher.submit_review.side_effect
+        for change in ({"reviewer_id": 18}, {"reviewer_type": "User"}, {"commit_sha": "d" * 40},
+                       {"state": "CHANGES_REQUESTED"}, {"id": 43}, {"body": "different"}):
+            with self.subTest(change=change):
+                def disagree(*args):
+                    receipt = submit(*args)
+                    self.github.list_pull_request_reviews.return_value = [replace(receipt, **change)]
+                    return receipt
+
+                self.publisher.submit_review.side_effect = disagree
+                result = self.run_bound()
+                self.assertEqual(result.failure.code, FailureCode.REMOTE_UNKNOWN)
+                self.assertEqual(result.outcome, ReviewOutcome.BLOCKED)
+                self.assertEqual(result.receipt.id, 42)
+                self.assertIsNone(result.confirmed_review)
+
+    def test_uncertain_publication_and_retryable_read(self):
+        self.publisher.submit_review.side_effect = TimeoutError("private")
+        result = self.run_bound()
+        self.assertEqual(result.effect, Effect.REMOTE_UNKNOWN)
+        self.assertEqual(result.failure.code, FailureCode.REMOTE_UNKNOWN)
+        self.github.get_issue.side_effect = GitHubError("private", 503)
+        result = self.run_bound()
+        self.assertEqual(result.failure.code, FailureCode.TRANSIENT_READ)
+        self.assertEqual(result.effect, Effect.NONE)
+
     def test_successful_approval_binds_the_exact_commit(self):
         review = self.run_review()
         self.assertEqual(review.verdict, "APPROVED")
-        self.github.get_issue.assert_called_once_with(7)
+        self.assertEqual(self.github.get_issue.call_count, 3)
         self.github.get_pull_request_files.assert_called_once_with(23)
-        self.assertEqual(self.github.get_pull_request.call_count, 4)
+        self.assertEqual(self.github.get_pull_request.call_count, 5)
         self.assertEqual(self.github.list_workflow_jobs.call_count, 2)
         self.github.list_workflow_jobs.assert_called_with(81, 2)
         self.assertEqual(self.github.download_artifact.call_count, 2)
@@ -479,8 +574,11 @@ class ReviewAgentTests(unittest.TestCase):
             self.assertEqual(sandbox, "read-only")
             self.assertFalse(cwd.is_relative_to(self.root))
             self.assertEqual(list(cwd.iterdir()), [])
-            for expected in ("Trusted review instructions", "Untrusted review data", _ISSUE.body, _PR.body, "+new"):
-                self.assertIn(expected, prompt)
+            self.assertIn("Trusted review instructions", prompt)
+            data = json.loads(prompt.split("Untrusted review data:\n", 1)[1])
+            self.assertEqual(data["issue"]["acceptance_criteria_and_body"], _ISSUE.body)
+            self.assertEqual(data["pull_request"]["body"], _PR.body)
+            self.assertIn("+new", data["git_evidence"]["full_patch"])
             self.assertNotIn("mock-", prompt)
             return _result(json.dumps(_APPROVED))
 

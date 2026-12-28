@@ -9,6 +9,7 @@ from http.client import HTTPException
 from pathlib import Path
 from threading import Lock
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, build_opener
 
 from .github_client import (
@@ -120,6 +121,39 @@ class GitHubAppAuth:
         except (ValueError, TypeError, RecursionError):
             failure = GitHubResponseError("Invalid GitHub App token response")
         raise failure
+
+    def resolve_bot_id(self) -> int:
+        """Resolve the authenticated App's bot for manual review without a configured ID."""
+        def read(path: str, *, authenticate: bool = False) -> dict:
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "software-factory"}
+            if authenticate:
+                headers["Authorization"] = f"Bearer {self._jwt()}"
+            try:
+                with self._opener.open(Request(_API + path, headers=headers), timeout=_TIMEOUT) as response:
+                    data = json.loads(response.read(65_537))
+                if isinstance(data, dict):
+                    return data
+            except HTTPError as error:
+                with error:
+                    failure = _http_failure(error)
+                raise failure
+            except (URLError, OSError, HTTPException):
+                raise GitHubNetworkError("GitHub App identity lookup failed") from None
+            except (ValueError, RecursionError):
+                pass
+            raise GitHubResponseError("Invalid GitHub App identity response")
+
+        app = read("/app", authenticate=True)
+        slug = app.get("slug")
+        if (type(app.get("id")) is not int or app["id"] != int(self._app_id)
+                or not isinstance(slug, str) or not re.fullmatch(r"[a-zA-Z0-9-]{1,100}", slug)):
+            raise GitHubResponseError("Unexpected authenticated GitHub App")
+        login = f"{slug}[bot]"
+        bot = read("/users/" + quote(login, safe=""))
+        if (bot.get("type") != "Bot" or bot.get("login") != login
+                or type(bot.get("id")) is not int or not 0 < bot["id"] <= 2**63 - 1):
+            raise GitHubResponseError("Unexpected GitHub App bot identity")
+        return bot["id"]
 
     def get_token(self) -> str:
         with self._lock:

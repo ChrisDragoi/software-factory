@@ -25,6 +25,8 @@ class TestThemeHistory(unittest.TestCase):
         playwright = cls.enterClassContext(sync_playwright())
         # Allow Chromium to retain documents across history navigation.
         cls.browser = playwright.chromium.launch(
+            channel="chromium",
+            args=["--enable-features=BackForwardCache"],
             ignore_default_args=["--disable-back-forward-cache"]
         )
         cls.addClassCleanup(cls.browser.close)
@@ -45,6 +47,11 @@ class TestThemeHistory(unittest.TestCase):
         home = f"{self.site}/index.html"
         calculator = f"{self.site}/calculator.html"
         with self.browser.new_context(color_scheme="light") as context:
+            context.add_init_script("""
+                window.addEventListener("pageshow", event => {
+                    window.historyRestored = event.persisted;
+                });
+            """)
             page = context.new_page()
             page.goto(home)
             self.assert_theme(page, "light")
@@ -56,11 +63,13 @@ class TestThemeHistory(unittest.TestCase):
 
             page.go_back(wait_until="commit")
             expect(page).to_have_url(home)
+            page.wait_for_function("window.historyRestored === true")
             self.assert_theme(page, "dark").click()
             self.assert_theme(page, "light")
             self.assertEqual(page.evaluate("localStorage.getItem('theme')"), "light")
 
             page.go_forward(wait_until="commit")
             expect(page).to_have_url(calculator)
+            page.wait_for_function("window.historyRestored === true")
             self.assert_theme(page, "light")
             expect(page.get_by_role("status", name="Calculator display")).to_be_visible()

@@ -38,6 +38,7 @@ class ExecutionError(str, Enum):
     START_FAILED = "start_failed"
     NONZERO_EXIT = "nonzero_exit"
     TIMEOUT = "timeout"
+    CANCELLED = "cancelled"
     INVALID_UTF8 = "invalid_utf8"
     MALFORMED_JSONL = "malformed_jsonl"
     MISSING_EVENTS = "missing_events"

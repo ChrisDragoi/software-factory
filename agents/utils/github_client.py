@@ -44,6 +44,7 @@ class PullRequest:
     head_repository_id: int | None = None
     base_repository: str | None = None
     head_repository: str | None = None
+    base_sha: str | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,7 @@ def _pull_request(data) -> PullRequest:
         _repository_id(head),
         _repository_name(base),
         _repository_name(head),
+        _field(base, "sha", str, optional=True),
     )
 
 
@@ -245,9 +247,29 @@ class GitHubClient:
             failure = GitHubResponseError("GitHub returned invalid JSON")
         raise failure
 
+    def get_repository_id(self) -> int:
+        data, _ = self._request("", max_bytes=_MAX_ACTIONS_JSON)
+        identity = _field(data, "id", int)
+        if identity <= 0 or _field(data, "full_name", str).casefold() != self.repository.casefold():
+            raise GitHubResponseError("Unexpected repository identity")
+        return identity
+
+    def get_branch_sha(self, branch: str) -> str:
+        if not re.fullmatch(r"main|coding/issue-[1-9][0-9]*-[0-9a-f]{32}", branch):
+            raise ValueError("Invalid factory branch")
+        data, _ = self._request(f"/git/ref/heads/{branch}", max_bytes=_MAX_ACTIONS_JSON)
+        obj = _field(data, "object", dict)
+        sha = _field(obj, "sha", str)
+        if (_field(data, "ref", str) != f"refs/heads/{branch}"
+                or _field(obj, "type", str) != "commit" or not _SHA.fullmatch(sha)):
+            raise GitHubResponseError("Unexpected branch identity")
+        return sha
+
     def get_issue(self, issue_number: int) -> Issue:
         _positive_number(issue_number)
         data, _ = self._request(f"/issues/{issue_number}")
+        if isinstance(data, dict) and "pull_request" in data:
+            raise GitHubResponseError("Expected an issue, received a pull request")
         return Issue(
             _field(data, "number", int),
             _field(data, "title", str),
@@ -428,4 +450,10 @@ class GitHubClient:
         data, _ = self._request(
             f"/pulls/{pr_number}/reviews", {"event": verdict, "body": body, "commit_id": commit_sha}
         )
-        return PullRequestReview(_field(data, "id", int), _field(data, "state", str), _field(data, "commit_id", str))
+        user = _field(data, "user", dict, optional=True)
+        return PullRequestReview(
+            _field(data, "id", int), _field(data, "state", str), _field(data, "commit_id", str),
+            _field(data, "body", str, optional=True),
+            _field(user, "id", int) if user is not None else None,
+            _field(user, "type", str) if user is not None else None,
+        )

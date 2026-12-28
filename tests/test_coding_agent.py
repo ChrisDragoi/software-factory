@@ -15,7 +15,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 from uuid import UUID
 
-from agents.coding_agent import CodingAgentError, _git, _validate_name, process_issue
+from agents.coding_agent import CodingAgentError, CodingOutcome, _git, _validate_name, process_issue, run_coding
+from agents.utils.contracts import (
+    Candidate, Effect, FailureCode, InitialRequest, IssueIdentity, ReviewFeedback, RevisionRequest, digest,
+)
 from agents.utils.audit_logger import AuditLogger, CodingStep
 from agents.utils.codex_runner import CodexResult, ExecutionError, run_codex
 from agents.utils.github_client import GitHubError, Issue, PullRequest, PullRequestFile, PullRequestReview
@@ -53,9 +56,17 @@ class CodingAgentTests(unittest.TestCase):
         self.github.get_issue.return_value = Issue(
             7, "Issue title", "Acceptance criteria: update the page", "open", ()
         )
-        self.pull = PullRequest(12, "Title", None, "open", _BRANCH, "main", _SHA)
+        self.github.repository = "owner/repo"
+        self.github.get_repository_id.return_value = 10
+        self.github.get_branch_sha.side_effect = lambda branch: _SHA if branch == "main" else "b" * 40
+        self.pull = PullRequest(12, "Title", "Closes #7", "open", _BRANCH, "main", "b" * 40,
+                                None, 10, 10, "owner/repo", "owner/repo", _SHA)
         self.attempt = self.enterContext(patch("agents.coding_agent.uuid4", return_value=_ATTEMPT))
-        self.github.create_pull_request.return_value = self.pull
+        def create(title, body, branch, base):
+            self.github.get_pull_request.return_value = replace(self.pull, head_branch=branch)
+            return self.github.get_pull_request.return_value
+
+        self.github.create_pull_request.side_effect = create
         self.git = self.enterContext(patch("agents.coding_agent._git", side_effect=self.fake_git))
         self.codex = self.enterContext(patch("agents.coding_agent.run_codex", side_effect=self.generate))
         self.enterContext(patch.dict(os.environ, {
@@ -74,6 +85,8 @@ class CodingAgentTests(unittest.TestCase):
             product = Path(args[-2]) / "website"
             product.mkdir(parents=True)
             (product / "index.html").write_bytes(b"original")
+        if args[0] == "rev-list":
+            return f"{self.pull.head_sha} {_SHA}\n"
         if args[0] == "diff":
             self.assertEqual((root / "website" / "index.html").read_bytes(), b"updated")
             self.assertEqual((root / _FEATURE["path"]).read_text(), _FEATURE["content"])
@@ -110,9 +123,111 @@ class CodingAgentTests(unittest.TestCase):
         self.github.create_pull_request.assert_not_called()
         self.assertEqual((self.root / "website" / "index.html").read_bytes(), b"original")
 
+    def run_bound(self, *, dry_run=False):
+        issue = IssueIdentity.from_issue(self.github.repository, 10, self.github.get_issue.return_value)
+        return run_coding(InitialRequest(issue, _SHA, _ATTEMPT, dry_run),
+                          root=self.root, github=self.github, audit=self.audit)
+
+    def test_manual_cli_preserves_dry_run_and_no_change_exit_codes(self):
+        from agents.coding_agent import main
+
+        with patch("agents.coding_agent.process_issue", return_value=None) as process, patch("builtins.print"):
+            self.assertEqual(main(["7"]), 0)
+            process.assert_called_once_with(7, dry_run=False, revise_pr=None, fix_ci=False)
+            self.assertEqual(main(["7", "--revise-pr", "12", "--fix-ci", "--dry-run"]), 0)
+            process.assert_called_with(7, dry_run=True, revise_pr=12, fix_ci=True)
+            process.side_effect = CodingAgentError("blocked")
+            self.assertEqual(main(["7"]), 1)
+
+    def test_typed_execution_usage_and_interruption(self):
+        self.codex.side_effect = None
+        for error, code in ((ExecutionError.TIMEOUT, FailureCode.TIMEOUT),
+                            (ExecutionError.CANCELLED, FailureCode.CANCELLED)):
+            with self.subTest(error=error):
+                self.codex.return_value = CodexResult(
+                    None, 2.5, ({"type": "turn.completed", "usage": {
+                        "input_tokens": 23, "output_tokens": True, "cached_input_tokens": -1,
+                    }},), "private-output", "", (error,),
+                )
+                result = self.run_bound()
+                self.assertEqual(result.failure.code, code)
+                self.assertEqual(result.execution.usage.input_tokens, 23)
+                self.assertIsNone(result.execution.usage.output_tokens)
+                self.assertIsNone(result.execution.usage.cached_input_tokens)
+                self.assertFalse(result.execution.usage.complete)
+                self.assertNotIn("private-output", repr(result))
+                self.assert_no_publication()
+
+    def test_bound_initial_confirmation_and_execution(self):
+        result = self.run_bound()
+        self.assertEqual(result.outcome, CodingOutcome.PR_CREATED)
+        self.assertEqual(result.effect, Effect.REMOTE_CONFIRMED)
+        self.assertEqual(result.candidate.head_sha, self.pull.head_sha)
+        self.assertEqual(result.confirmed_sha, result.resulting_sha)
+        self.assertEqual(result.previous_sha, _SHA)
+        self.assertEqual(result.branch, _BRANCH)
+        self.assertEqual(result.pr_number, 12)
+        self.assertIsNone(result.failure)
+        self.assertTrue(result.policy_digest)
+        self.assertEqual(result.execution.execution_id,
+                         next(e["execution_id"] for e in self.records() if "execution_id" in e))
+        self.assertFalse(result.execution.usage.complete)
+        self.assertIsNone(result.execution.usage.input_tokens)
+
+    def test_dry_run_and_no_changes_are_distinct(self):
+        self.assertEqual(self.run_bound(dry_run=True).outcome, CodingOutcome.VALIDATED_ONLY)
+        self.codex.side_effect = None
+        self.codex.return_value = _SUCCESS
+        self.assertEqual(self.run_bound().outcome, CodingOutcome.NO_CHANGES)
+        self.assert_no_publication()
+
+    def test_policy_and_validation_failures(self):
+        self.codex.side_effect = None
+        for proposal, code in (
+            (_proposal([{"path": "agents/config.py", "content": "x"}]), FailureCode.POLICY),
+            (_proposal([{"content": "x"}]), FailureCode.VALIDATION),
+        ):
+            with self.subTest(code=code):
+                self.codex.return_value = proposal
+                result = self.run_bound()
+                self.assertEqual(result.failure.code, code)
+                self.assertEqual(result.failure.stage, "validation")
+                self.assertEqual(result.effect, Effect.NONE)
+                self.assert_no_publication()
+
+    def test_changed_issue_before_push_blocks_publication(self):
+        issue = self.github.get_issue.return_value
+        self.github.get_issue.side_effect = [issue, replace(issue, body="different criteria")]
+        result = self.run_bound()
+        self.assertEqual(result.failure.code, FailureCode.STALE)
+        self.assertEqual(result.effect, Effect.LOCAL_ONLY)
+        self.assertNotIn("push", [cmd[0] for cmd in self.git_commands()])
+
+    def test_ambiguous_pr_write_keeps_confirmed_branch(self):
+        self.github.create_pull_request.side_effect = TimeoutError("sensitive")
+        result = self.run_bound()
+        self.assertEqual(result.failure.code, FailureCode.REMOTE_UNKNOWN)
+        self.assertEqual(result.effect, Effect.REMOTE_UNKNOWN)
+        self.assertEqual(result.confirmed_sha, self.pull.head_sha)
+        self.assertIsNone(result.pr_number)
+        self.assertNotIn("sensitive", repr(result))
+
+    def test_cleanup_failure_keeps_confirmed_pr(self):
+        def fail_cleanup(root, hooks, *args):
+            if args[:2] == ("worktree", "remove"):
+                raise CodingAgentError("cleanup failed")
+            return self.fake_git(root, hooks, *args)
+
+        self.git.side_effect = fail_cleanup
+        result = self.run_bound()
+        self.assertEqual(result.effect, Effect.REMOTE_CONFIRMED)
+        self.assertEqual(result.candidate.pr_number, 12)
+        self.assertEqual(result.failure.stage, "cleanup")
+        self.github.create_pull_request.assert_called_once()
+
     def test_success_and_pull_request(self):
         self.assertEqual(self.run_issue(), self.pull)
-        self.github.get_issue.assert_called_once_with(7)
+        self.assertEqual(self.github.get_issue.call_count, 3)
         self.assertIn(("add", "-A", "--", "tests/website/features", "website"), self.git_commands())
         self.assertIn(("commit", "-m", "Implement website issue #7"), self.git_commands())
         self.assertIn(
@@ -456,6 +571,8 @@ class RevisionTests(unittest.TestCase):
             17, "Bot",
         )
         self.github = Mock()
+        self.github.repository = "owner/repo"
+        self.github.get_repository_id.return_value = 10
         self.github.get_issue.return_value = Issue(7, "Ticket", "Acceptance criteria: visible status", "open", ())
         self.github.get_pull_request.return_value = self.pr
         self.github.list_pull_request_reviews.return_value = [self.review]
@@ -503,6 +620,7 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(pre_push, (hooks / "pre-push").read_bytes())
             self.assertIn(self.pr_sha.encode(), pre_push)
             self.assertIn(self.new_sha.encode(), pre_push)
+            self.github.get_pull_request.return_value = replace(self.pr, head_sha=self.new_sha, merge_commit_sha=None)
         return ""
 
     def generate(self, prompt, *, cwd, sandbox):
@@ -533,10 +651,66 @@ class RevisionTests(unittest.TestCase):
         self.github.create_pull_request.assert_not_called()
         self.assertNotIn("push", [args[0] for args in self.commands()])
 
+    def bound_revision(self):
+        self.pr = replace(self.pr, base_sha=_SHA)
+        self.github.get_pull_request.return_value = self.pr
+        identity = IssueIdentity.from_issue(self.github.repository, 10, self.github.get_issue.return_value)
+        return RevisionRequest(Candidate.from_pr(identity, self.pr),
+                               ReviewFeedback(self.review.id, 17, digest(self.review.body)))
+
+    def test_recovery_requires_exact_failed_attempt(self):
+        from agents.utils.ci_recovery import verify_failed_ci
+
+        request = self.bound_revision()
+        self.pr = replace(self.pr, base_sha="e" * 40)
+        self.configure_failed_ci()
+        candidate = Candidate.from_pr(request.candidate.issue, self.pr)
+        authority = verify_failed_ci(self.github, self.pr, {})
+        request = replace(request, candidate=candidate, authority=replace(authority, run_attempt=3))
+        result = run_coding(request, root=self.root, github=self.github, audit=self.audit)
+        self.assertEqual(result.failure.code, FailureCode.STALE)
+        self.github.download_step_log.assert_not_called()
+        self.codex.assert_not_called()
+        self.assert_no_publication()
+
+    def test_revision_confirms_remote_head(self):
+        request = self.bound_revision()
+        result = run_coding(request, root=self.root, github=self.github, audit=self.audit)
+        self.assertEqual(result.outcome, CodingOutcome.REVISION_PUSHED)
+        self.assertEqual(result.confirmed_sha, self.new_sha)
+        self.assertEqual(result.previous_sha, self.pr_sha)
+        self.assertEqual(result.effect, Effect.REMOTE_CONFIRMED)
+        self.assertEqual(result.authority, request.authority)
+        self.assertEqual(result.attempt_id, self.final_audit()["revision_attempt_id"])
+
+    def test_revision_rejects_substituted_feedback_or_candidate(self):
+        request = self.bound_revision()
+        for changed in (
+            replace(request, authority=replace(request.authority, review_id=30)),
+            replace(request, authority=replace(request.authority, body_digest=digest("new"))),
+            replace(request, candidate=replace(request.candidate, head_sha="d" * 40)),
+            replace(request, candidate=replace(request.candidate, base_sha="e" * 40)),
+        ):
+            with self.subTest(changed=changed):
+                result = run_coding(changed, root=self.root, github=self.github, audit=self.audit)
+                self.assertEqual(result.failure.code, FailureCode.STALE)
+                self.assert_no_publication()
+        self.codex.assert_not_called()
+
+    def test_revision_needs_readback_after_push(self):
+        request = self.bound_revision()
+        self.github.get_pull_request.side_effect = [self.pr, self.pr, self.pr]
+        result = run_coding(request, root=self.root, github=self.github, audit=self.audit)
+        self.assertEqual(result.effect, Effect.REMOTE_UNKNOWN)
+        self.assertEqual(result.failure.code, FailureCode.REMOTE_UNKNOWN)
+        self.assertEqual(result.resulting_sha, self.new_sha)
+        self.assertIsNone(result.confirmed_sha)
+        self.assertEqual(self.commands()[-1][0], "push")
+
     def test_revision_pushes_to_existing_pr_branch_without_force(self):
         self.assertEqual(self.revise(), replace(self.pr, head_sha=self.new_sha))
-        self.github.get_issue.assert_called_once_with(7)
-        self.assertEqual(self.github.get_pull_request.call_count, 2)
+        self.assertEqual(self.github.get_issue.call_count, 2)
+        self.assertEqual(self.github.get_pull_request.call_count, 3)
         self.assertEqual(self.github.list_pull_request_reviews.call_count, 2)
         commands = self.commands()
         self.assertIn(("fetch", "--no-tags", "--no-recurse-submodules", _PUSH_URL, f"refs/heads/{_BRANCH}"), commands)

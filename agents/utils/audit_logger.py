@@ -7,6 +7,7 @@ from enum import Enum
 from pathlib import Path
 from uuid import uuid4
 
+from .contracts import Execution, TokenUsage
 from .codex_runner import CodexResult, ExecutionError
 
 _DEFAULT_LOG_DIRECTORY = Path(__file__).resolve().parents[2] / "audit" / "local"
@@ -77,6 +78,7 @@ def _append_codex_metadata(record: dict[str, object], result: CodexResult) -> No
             if isinstance(thread_id, str) and _THREAD_ID.fullmatch(thread_id):
                 record["codex_thread_id"] = thread_id
         elif event.get("type") == "turn.completed":
+            record.pop("token_usage", None)
             usage = event.get("usage")
             if isinstance(usage, dict):
                 counts = {
@@ -86,6 +88,13 @@ def _append_codex_metadata(record: dict[str, object], result: CodexResult) -> No
                 }
                 if counts:
                     record["token_usage"] = counts
+
+
+def execution_metadata(result: CodexResult) -> Execution:
+    metadata = {}
+    _append_codex_metadata(metadata, result)
+    return Execution(str(uuid4()), metadata.get("codex_thread_id"), result.duration_seconds,
+                     result.exit_code, result.errors, TokenUsage(**metadata.get("token_usage", {})))
 
 
 class AuditLogger:
@@ -136,7 +145,7 @@ class AuditLogger:
 
     def record_review_step(
         self, issue_number: int, pr_number: int, step: ReviewStep, outcome: str, *,
-        dry_run: bool, ci: dict | None = None,
+        dry_run: bool, ci: dict | None = None, publication: dict | None = None,
     ) -> None:
         """Record allowlisted review stages without review content."""
         if any(type(number) is not int or not 0 < number <= 2**63 - 1 for number in (issue_number, pr_number)):
@@ -147,6 +156,15 @@ class AuditLogger:
         ):
             raise ValueError("Unsupported review audit event")
         metadata = {}
+        if publication is not None:
+            if (step != ReviewStep.PUBLISH or dry_run or outcome != "succeeded"
+                    or set(publication) != {"review_id", "reviewer_id", "reviewed_sha", "verdict"}
+                    or any(type(publication[key]) is not int or not 0 < publication[key] <= 2**63 - 1
+                           for key in ("review_id", "reviewer_id"))
+                    or not re.fullmatch(r"[0-9a-f]{40}", publication["reviewed_sha"])
+                    or publication["verdict"] not in ("APPROVED", "CHANGES_REQUESTED")):
+                raise ValueError("Unexpected review publication metadata")
+            metadata.update(publication)
         if ci is not None:
             if not ci_step or type(ci) is not dict:
                 raise ValueError("Unexpected CI audit metadata")
@@ -179,6 +197,7 @@ class AuditLogger:
         issue_number: int,
         action: AuditAction,
         result: CodexResult,
+        execution_id: str | None = None, attempt_id: str | None = None,
     ) -> str:
         """Append an audit entry and return its generated execution ID."""
         if not isinstance(agent, AgentIdentity) or not isinstance(action, AuditAction):
@@ -186,10 +205,15 @@ class AuditLogger:
         if type(issue_number) is not int or not 0 < issue_number <= 2**63 - 1:
             raise ValueError("Expected a positive GitHub issue number")
 
-        execution_id = str(uuid4())
+        if execution_id is None:
+            execution_id = str(uuid4())
+        if not _THREAD_ID.fullmatch(execution_id):
+            raise ValueError("Invalid execution ID")
         status = "failed"
         if ExecutionError.TIMEOUT in result.errors:
             status = "timed_out"
+        elif ExecutionError.CANCELLED in result.errors:
+            status = "cancelled"
         elif result.succeeded:
             status = "succeeded"
 
@@ -206,6 +230,10 @@ class AuditLogger:
                 code for code, pattern in _SECURITY_FAILURES.items() if pattern.search(stderr)
             ],
         }
+        if attempt_id is not None:
+            if not isinstance(attempt_id, str) or not _THREAD_ID.fullmatch(attempt_id):
+                raise ValueError("Invalid attempt ID")
+            record["attempt_id"] = attempt_id
         _append_codex_metadata(record, result)
 
         self._append(record)
